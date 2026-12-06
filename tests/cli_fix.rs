@@ -88,3 +88,20 @@ fn fix_on_files_reports_diagnostics_on_stderr_only() {
     );
     assert_eq!(fs::read_to_string(dir.path().join("q.sql")).unwrap(), FIXED);
 }
+
+#[test]
+fn fixing_the_same_file_twice_on_the_command_line_fixes_it_once() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("q.sql"), DIRTY).unwrap();
+
+    let out = bqvalid(dir.path(), &["--fix", "q.sql", "q.sql"]);
+
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(stderr.matches("fixed 1 issue(s)").count(), 1, "{stderr}");
+    assert!(!stderr.contains("changed"), "{stderr}");
+    assert!(
+        !stderr.contains("Unnecessary ORDER BY"),
+        "stale diagnostic: {stderr}"
+    );
+    assert_eq!(fs::read_to_string(dir.path().join("q.sql")).unwrap(), FIXED);
+}

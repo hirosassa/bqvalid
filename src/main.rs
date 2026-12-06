@@ -365,8 +365,11 @@ fn process_sql(
 
 /// Expand the CLI file arguments into the set of `.sql` files to analyse,
 /// walking directories recursively. Walk errors are logged to stderr and
-/// skipped.
+/// skipped. A file reached more than once (`a.sql a.sql`, or a directory plus a
+/// file inside it) is kept once, at its first occurrence: analysing it twice
+/// would make `--fix` race with itself and `--diff` print the patch twice.
 fn collect_targets(files: Vec<String>) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
     files
         .into_iter()
         .flat_map(|f| {
@@ -382,6 +385,7 @@ fn collect_targets(files: Vec<String>) -> Vec<PathBuf> {
                 .filter(is_sql)
                 .map(DirEntry::into_path)
         })
+        .filter(|path| seen.insert(fs::canonicalize(path).unwrap_or_else(|_| path.clone())))
         .collect()
 }
 
@@ -1159,5 +1163,26 @@ where
                 .is_symlink()
         );
         assert_eq!(fs::read_to_string(&real).unwrap(), FIXED);
+    }
+
+    #[test]
+    fn collect_targets_drops_files_reached_more_than_once() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("a.sql");
+        fs::write(&file, "SELECT 1").unwrap();
+        let (dir_arg, file_arg) = (dir.path().display().to_string(), file.display().to_string());
+
+        for args in [
+            [file_arg.as_str(), file_arg.as_str()],
+            [dir_arg.as_str(), file_arg.as_str()],
+            [dir_arg.as_str(), dir_arg.as_str()],
+        ] {
+            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            assert_eq!(
+                collect_targets(args.clone()),
+                vec![file.clone()],
+                "{args:?}"
+            );
+        }
     }
 }
