@@ -38,7 +38,7 @@ fn scope_query_body<'a>(
     sql: &str,
 ) -> Option<(NodeRef<'a>, &'static str, &'static str)> {
     match scope.kind() {
-        "ASTQuery" if is_nested_query(scope) && !is_array_subquery(scope, sql) => {
+        "ASTQuery" if is_nested_query(scope) && order_by_is_ignored(scope, sql) => {
             Some((*scope, "ASTOrderBy", "ASTLimitOffset"))
         }
         _ => None,
@@ -56,17 +56,27 @@ fn is_nested_query(query: &NodeRef<'_>) -> bool {
     })
 }
 
-/// True when the query is the body of an `ARRAY(SELECT ...)` expression. The
-/// array keeps the subquery's row order, so its ORDER BY is meaningful.
-fn is_array_subquery(query: &NodeRef<'_>, sql: &str) -> bool {
-    query
+/// True when an `ORDER BY` in this query is meaningless, as opposed to the body
+/// of an `ARRAY(SELECT ...)` expression, where the sort fixes the array's order.
+///
+/// googlesql's `AstNode` does not expose the `ASTExpressionSubquery` modifier,
+/// so it is read from the node's first token instead. Node ranges start at the
+/// first token, so comments and whitespace between `ARRAY` and `(` cannot hide
+/// it. Only a plain scalar subquery (`(SELECT ...)`) and `EXISTS` are known to
+/// ignore ordering; any other modifier is treated as order-sensitive.
+fn order_by_is_ignored(query: &NodeRef<'_>, sql: &str) -> bool {
+    let Some(parent) = query
         .parent()
         .filter(|parent| parent.kind() == "ASTExpressionSubquery")
-        .is_some_and(|parent| {
-            get_node_text(&parent, sql)
-                .get(..5)
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("array"))
-        })
+    else {
+        return true;
+    };
+    let text = get_node_text(&parent, sql).trim_start();
+    text.starts_with('(')
+        || text
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .next()
+            .is_some_and(|keyword| keyword.eq_ignore_ascii_case("exists"))
 }
 
 fn check_unnecessary_order_by_in_scope(scope_node: &NodeRef<'_>, sql: &str) -> Option<Diagnostic> {
@@ -196,6 +206,15 @@ order by id;
         }
     }
 
+    #[rstest]
+    #[case("SELECT (SELECT x FROM t ORDER BY x) AS v")]
+    #[case("SELECT /* c */ (SELECT x FROM t ORDER BY x) AS v")]
+    #[case("SELECT EXISTS(SELECT x FROM t ORDER BY x) AS v")]
+    #[case("SELECT exists /* c */ (SELECT x FROM t ORDER BY x) AS v")]
+    fn scalar_and_exists_subquery_order_by_is_flagged(#[case] sql: &str) {
+        assert_eq!(run_rule(&UnnecessaryOrderBy, sql).len(), 1);
+    }
+
     #[test]
     fn limit_or_final_order_by_is_not_flagged() {
         // Adding LIMIT to a CTE ORDER BY, or a top-level trailing ORDER BY, is not
@@ -209,6 +228,11 @@ order by id;
     #[rstest]
     #[case("SELECT ARRAY(SELECT x FROM t ORDER BY x) AS xs")]
     #[case("SELECT ARRAY(SELECT x FROM t ORDER BY x) AS xs FROM u")]
+    #[case("SELECT ARRAY /* c */ (SELECT x FROM t ORDER BY x) AS xs")]
+    #[case("SELECT ARRAY -- c\n (SELECT x FROM t ORDER BY x) AS xs")]
+    #[case("SELECT ARRAY\n(SELECT x FROM t ORDER BY x) AS xs")]
+    #[case("SELECT array(SELECT x FROM t ORDER BY x) AS xs")]
+    #[case("SELECT Array (SELECT x FROM t ORDER BY x) AS xs")]
     fn array_subquery_order_by_is_not_flagged(#[case] sql: &str) {
         // ARRAY(subquery) preserves the subquery's row order, so its ORDER BY has
         // an effect even without LIMIT.
