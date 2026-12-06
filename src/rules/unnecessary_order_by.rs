@@ -1,6 +1,7 @@
 use crate::ast::NodeRef;
 
 use crate::diagnostic::{Diagnostic, Severity};
+use crate::fix::{Edit, Fix};
 use crate::rules::helpers::{
     find_child_of_kind, get_node_text, has_child_of_kind, one_based_start,
 };
@@ -86,13 +87,18 @@ fn check_unnecessary_order_by_in_scope(scope_node: &NodeRef<'_>, sql: &str) -> O
         && let Some(order_by_node) = find_child_of_kind(&query_body, order_by_kind)
     {
         let (row, col) = one_based_start(&order_by_node);
+        let fix = Fix::new(vec![Edit::delete_with_leading_whitespace(
+            sql,
+            order_by_node.byte_range(),
+        )]);
         return Some(Diagnostic::new(
             RULE_ID,
             Severity::Warning,
             row,
             col,
             "Unnecessary ORDER BY: This ORDER BY clause has no effect without LIMIT/OFFSET or in aggregate functions".to_string(),
-        ));
+        )
+        .with_fix(fix));
     }
 
     None
@@ -109,8 +115,18 @@ fn check_unnecessary_order_by_in_scope(scope_node: &NodeRef<'_>, sql: &str) -> O
 )]
 mod tests {
     use super::*;
-    use crate::rules::helpers::run_rule;
+    use crate::fix::apply_fixes;
+    use crate::rules::helpers::{parse_sql, run_rule};
     use rstest::rstest;
+
+    /// Run the rule and apply every fix it offers.
+    fn fixed(sql: &str) -> String {
+        let fixes: Vec<Fix> = run_rule(&UnnecessaryOrderBy, sql)
+            .iter()
+            .filter_map(|d| d.fix().cloned())
+            .collect();
+        apply_fixes(sql, &fixes)
+    }
 
     #[rstest]
     #[case(
@@ -247,5 +263,66 @@ order by id;
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].row(), 1);
         assert_eq!(diagnostics[0].col(), order_col + 1);
+    }
+
+    #[rstest]
+    #[case(
+        "WITH s AS (SELECT id FROM t ORDER BY id) SELECT * FROM s",
+        "WITH s AS (SELECT id FROM t) SELECT * FROM s"
+    )]
+    #[case(
+        "SELECT * FROM (SELECT id FROM t ORDER BY id DESC, name) WHERE id > 1",
+        "SELECT * FROM (SELECT id FROM t) WHERE id > 1"
+    )]
+    #[case(
+        "WITH s AS (\n  SELECT id\n  FROM t\n  ORDER BY id\n)\nSELECT * FROM s",
+        "WITH s AS (\n  SELECT id\n  FROM t\n)\nSELECT * FROM s"
+    )]
+    fn fix_removes_the_order_by_and_leading_whitespace(#[case] sql: &str, #[case] expected: &str) {
+        assert_eq!(fixed(sql), expected);
+    }
+
+    #[test]
+    fn fix_is_idempotent() {
+        let sql = "WITH a AS (SELECT id FROM t ORDER BY id), b AS (SELECT id FROM a ORDER BY id) SELECT * FROM b";
+        let once = fixed(sql);
+        assert!(run_rule(&UnnecessaryOrderBy, &once).is_empty());
+        assert_eq!(fixed(&once), once);
+    }
+
+    #[test]
+    fn fix_uses_absolute_offsets_in_multi_statement_scripts() {
+        let sql = "SELECT 1;\nSELECT * FROM (SELECT id FROM t ORDER BY id);\nSELECT * FROM (SELECT id FROM u ORDER BY id)";
+        let mut module = crate::build_module().unwrap();
+        let parsed = module.parse_statements(sql).unwrap();
+        let fixes: Vec<Fix> = parsed
+            .statements()
+            .iter()
+            .flat_map(|st| {
+                let ast = crate::ast::Ast::from_googlesql_root(st.root(), sql);
+                crate::rules::run_rules_ignoring(&ast, sql, &std::collections::HashSet::new())
+            })
+            .filter_map(|d| d.fix().cloned())
+            .collect();
+        assert_eq!(fixes.len(), 2);
+        assert_eq!(
+            apply_fixes(sql, &fixes),
+            "SELECT 1;\nSELECT * FROM (SELECT id FROM t);\nSELECT * FROM (SELECT id FROM u)"
+        );
+    }
+
+    #[test]
+    fn fix_is_correct_after_multibyte_text() {
+        let sql = "SELECT '日本語' AS c FROM (SELECT '日本語' AS c FROM t ORDER BY c)";
+        assert_eq!(
+            fixed(sql),
+            "SELECT '日本語' AS c FROM (SELECT '日本語' AS c FROM t)"
+        );
+    }
+
+    #[test]
+    fn fixed_sql_still_parses() {
+        let sql = "WITH s AS (SELECT id FROM t ORDER BY id) SELECT * FROM s";
+        let _ = parse_sql(&fixed(sql));
     }
 }

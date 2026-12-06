@@ -21,6 +21,17 @@ impl Edit {
         }
     }
 
+    /// An edit that deletes `byte_range` together with the whitespace right
+    /// before it, so removing a clause does not leave a blank gap behind.
+    pub fn delete_with_leading_whitespace(sql: &str, byte_range: Range<usize>) -> Self {
+        let start = sql
+            .get(..byte_range.start)
+            .map_or(byte_range.start, |head| {
+                head.trim_end_matches(char::is_whitespace).len()
+            });
+        Self::delete(start..byte_range.end)
+    }
+
     fn overlaps(&self, other: &Self) -> bool {
         let (a, b) = (&self.byte_range, &other.byte_range);
         // Empty ranges (pure insertions) at the same offset would otherwise be
@@ -173,6 +184,14 @@ mod tests {
     #[test]
     fn multibyte_text_is_edited_on_boundaries() {
         assert_eq!(apply_fixes("日本語", &[replace(3..6, "")]), "日語");
+    }
+
+    #[test]
+    fn delete_with_leading_whitespace_swallows_preceding_blanks() {
+        let sql = "from t\n  order by x\n)";
+        let start = sql.find("order").unwrap();
+        let edit = Edit::delete_with_leading_whitespace(sql, start..start + "order by x".len());
+        assert_eq!(apply_fixes(sql, &[Fix::new(vec![edit])]), "from t\n)");
     }
 
     #[test]
