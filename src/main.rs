@@ -93,8 +93,8 @@ impl Args {
     }
 }
 
-/// One input's analysis: the diagnostics left after fixing (all of them when no
-/// fix was requested) and the fixed SQL when any fix was applied.
+/// One input's analysis: the diagnostics of the text as given, and the fixed
+/// SQL when any fix was applied.
 struct Analysis {
     diagnostics: Vec<Diagnostic>,
     fixed: Option<Fixed>,
@@ -113,6 +113,9 @@ enum SkipReason {
 struct Fixed {
     sql: String,
     count: usize,
+    /// Diagnostics of the fixed text (positions refer to it). Only filled for
+    /// `--fix`, and only reported once the fixed text has actually been written.
+    remaining: Vec<Diagnostic>,
 }
 
 fn main() -> ExitCode {
@@ -139,7 +142,7 @@ fn main() -> ExitCode {
 
     // Both inputs converge on `Vec<FileResult>`; `show_paths` only distinguishes
     // the two in the plain format (files prefix the path, stdin does not).
-    let (processed, show_paths) = if args.files.is_empty() {
+    let (mut processed, show_paths) = if args.files.is_empty() {
         match analyse_stdin(&stdin, &ignore, fix_mode) {
             Some(processed) => (processed, false),
             None => return ExitCode::FAILURE,
@@ -155,7 +158,7 @@ fn main() -> ExitCode {
     let mut write_failed = false;
     if let Some(mode) = fix_mode {
         match apply_outcomes(
-            &processed,
+            &mut processed,
             mode,
             show_paths,
             &mut io::stdout().lock(),
@@ -219,8 +222,12 @@ impl Processed {
 /// Act on the computed fixes: write files / print fixed stdin SQL (`Write`) or
 /// print unified diffs (`Diff`). Returns `true` when a file could not be
 /// written.
+///
+/// A file's reported diagnostics become those of its fixed text only once that
+/// text is out (written, or printed for stdin); when the write fails the file
+/// still holds the original problems, so those stay reported.
 fn apply_outcomes<O: Write, E: Write>(
-    processed: &[Processed],
+    processed: &mut [Processed],
     mode: FixMode,
     is_files: bool,
     out: &mut O,
@@ -229,7 +236,7 @@ fn apply_outcomes<O: Write, E: Write>(
     let mut write_failed = false;
     for p in processed {
         let path = p.result.path.display().to_string();
-        let Some(fixed) = &p.fixed else {
+        let Some(fixed) = &mut p.fixed else {
             if mode == FixMode::Write && !is_files {
                 write!(out, "{}", p.source)?;
             }
@@ -237,9 +244,15 @@ fn apply_outcomes<O: Write, E: Write>(
         };
         match (mode, is_files) {
             (FixMode::Diff, _) => write!(out, "{}", unified_diff(&path, &p.source, &fixed.sql))?,
-            (FixMode::Write, false) => write!(out, "{}", fixed.sql)?,
+            (FixMode::Write, false) => {
+                write!(out, "{}", fixed.sql)?;
+                p.result.diagnostics = std::mem::take(&mut fixed.remaining);
+            }
             (FixMode::Write, true) => match fs::write(&p.result.path, &fixed.sql) {
-                Ok(()) => writeln!(err, "{}: fixed {} issue(s)", path, fixed.count)?,
+                Ok(()) => {
+                    writeln!(err, "{}: fixed {} issue(s)", path, fixed.count)?;
+                    p.result.diagnostics = std::mem::take(&mut fixed.remaining);
+                }
                 Err(e) => {
                     writeln!(err, "{}: Error writing file: {}", path, e)?;
                     write_failed = true;
@@ -429,18 +442,18 @@ fn analyse_and_fix(
         };
         return unfixed(original.diagnostics, Some(reason));
     }
-    // `--diff` writes nothing, so the original diagnostics (with original
-    // positions) are what remains; only `--fix` reports the fixed text's.
-    let diagnostics = if mode == Some(FixMode::Write) {
+    // `--diff` writes nothing, so the original diagnostics stay the report.
+    let remaining = if mode == Some(FixMode::Write) {
         after.diagnostics
     } else {
-        original.diagnostics
+        Vec::new()
     };
     Analysis {
-        diagnostics,
+        diagnostics: original.diagnostics,
         fixed: Some(Fixed {
             sql: fixed_sql,
             count,
+            remaining,
         }),
         skipped: None,
     }
@@ -880,9 +893,11 @@ where
         let analysis = analyse_and_fix(&mut module, DIRTY, &HashSet::new(), Some(FixMode::Write));
         let fixed = analysis.fixed.expect("a fix is applied");
         assert_eq!((fixed.sql.as_str(), fixed.count), (FIXED, 1));
-        // use_current_date has no autofix, so exactly that diagnostic remains.
-        assert_eq!(analysis.diagnostics.len(), 1);
-        assert_eq!(analysis.diagnostics[0].rule_id(), "use_current_date");
+        // use_current_date has no autofix, so exactly that diagnostic remains in
+        // the fixed text; the original also carried the ORDER BY one.
+        assert_eq!(fixed.remaining.len(), 1);
+        assert_eq!(fixed.remaining[0].rule_id(), "use_current_date");
+        assert_eq!(analysis.diagnostics.len(), 2);
     }
 
     #[test]
@@ -913,10 +928,12 @@ where
         let dir = tempdir().unwrap();
         let path = dir.path().join("q.sql");
         fs::write(&path, DIRTY).unwrap();
-        let processed = analyse_paths(vec![path.clone()], &HashSet::new(), Some(FixMode::Write));
+        let mut processed =
+            analyse_paths(vec![path.clone()], &HashSet::new(), Some(FixMode::Write));
         let (mut out, mut err) = (Vec::new(), Vec::new());
 
-        let failed = apply_outcomes(&processed, FixMode::Write, true, &mut out, &mut err).unwrap();
+        let failed =
+            apply_outcomes(&mut processed, FixMode::Write, true, &mut out, &mut err).unwrap();
 
         assert!(!failed);
         assert_eq!(fs::read_to_string(&path).unwrap(), FIXED);
@@ -933,10 +950,10 @@ where
         let dir = tempdir().unwrap();
         let path = dir.path().join("q.sql");
         fs::write(&path, DIRTY).unwrap();
-        let processed = analyse_paths(vec![path.clone()], &HashSet::new(), Some(FixMode::Diff));
+        let mut processed = analyse_paths(vec![path.clone()], &HashSet::new(), Some(FixMode::Diff));
         let (mut out, mut err) = (Vec::new(), Vec::new());
 
-        apply_outcomes(&processed, FixMode::Diff, true, &mut out, &mut err).unwrap();
+        apply_outcomes(&mut processed, FixMode::Diff, true, &mut out, &mut err).unwrap();
 
         assert_eq!(fs::read_to_string(&path).unwrap(), DIRTY);
         let out = String::from_utf8(out).unwrap();
@@ -968,7 +985,7 @@ where
     fn stdin_write_mode_emits_fixed_sql_or_the_original_when_clean() {
         let mut module = new_module().expect("googlesql module builds");
         let run = |module: &mut Module, sql: &str| {
-            let processed = vec![process_sql(
+            let mut processed = vec![process_sql(
                 module,
                 PathBuf::from("<stdin>"),
                 sql.to_string(),
@@ -976,10 +993,46 @@ where
                 Some(FixMode::Write),
             )];
             let mut out = Vec::new();
-            apply_outcomes(&processed, FixMode::Write, false, &mut out, &mut Vec::new()).unwrap();
+            apply_outcomes(
+                &mut processed,
+                FixMode::Write,
+                false,
+                &mut out,
+                &mut Vec::new(),
+            )
+            .unwrap();
             String::from_utf8(out).unwrap()
         };
         assert_eq!(run(&mut module, DIRTY), FIXED);
         assert_eq!(run(&mut module, "SELECT 1"), "SELECT 1");
+    }
+
+    #[test]
+    fn unwritable_file_keeps_reporting_its_original_diagnostics() {
+        // If the fixed text cannot be written, the file still contains the
+        // original problems, so they must not be replaced by the diagnostics of
+        // the (never written) fixed text.
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.sql");
+        fs::write(&path, DIRTY).unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions).unwrap();
+        let mut processed =
+            analyse_paths(vec![path.clone()], &HashSet::new(), Some(FixMode::Write));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+
+        let failed =
+            apply_outcomes(&mut processed, FixMode::Write, true, &mut out, &mut err).unwrap();
+
+        assert!(failed, "a write failure must be reported");
+        assert_eq!(fs::read_to_string(&path).unwrap(), DIRTY);
+        let rules: Vec<_> = processed[0]
+            .result
+            .diagnostics
+            .iter()
+            .map(|d| d.rule_id())
+            .collect();
+        assert!(rules.contains(&"unnecessary_order_by"), "{rules:?}");
     }
 }
