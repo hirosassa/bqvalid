@@ -173,10 +173,9 @@ fn main() -> ExitCode {
     }
     let results: Vec<FileResult> = processed.into_iter().map(|p| p.result).collect();
 
-    // When stdout carries fixed SQL (stdin + --fix), lint diagnostics move to
-    // stderr so the stream stays valid SQL.
-    let diagnostics_to_stderr = fix_mode == Some(FixMode::Write) && !show_paths;
-    let mut sink: Box<dyn Write> = if diagnostics_to_stderr {
+    // In fix mode stdout carries fixed SQL or a patch, so lint diagnostics move
+    // to stderr to keep that stream machine-consumable (`| patch`, `| git apply`).
+    let mut sink: Box<dyn Write> = if fix_mode.is_some() {
         Box::new(io::stderr())
     } else {
         Box::new(io::stdout().lock())

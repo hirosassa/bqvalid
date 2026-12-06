@@ -71,18 +71,24 @@ failures) go to stderr, so either format can be piped cleanly.
 
 `--fix` rewrites files in place for the rules that can be fixed automatically,
 and prints how many issues it fixed per file to stderr. Diagnostics that remain
-after fixing are reported as usual and still make the exit code non-zero.
+after fixing are still reported and make the exit code non-zero.
 
 ```shell
 bqvalid --fix sql/            # rewrite files in place
-bqvalid --diff sql/           # show the changes as a unified diff, write nothing
-bqvalid --fix < query.sql     # stdin: fixed SQL on stdout, diagnostics on stderr
+bqvalid --diff sql/ | git apply   # show the changes as a patch, write nothing
+bqvalid --fix < query.sql     # stdin: fixed SQL on stdout
 ```
 
-`--diff` never modifies files, even when combined with `--fix`. The fixed SQL is
-re-parsed before it is written; if it would no longer parse, or the file already
-has a syntax error, the file is left untouched. `--fix` / `--diff` cannot be
-combined with `--format json` or `--format sarif`.
+In `--fix` / `--diff` mode stdout carries only the fixed SQL or the patch (with
+`a/<path>` / `b/<path>` headers); all diagnostics go to stderr.
+
+`--diff` never modifies files, even when combined with `--fix`, and reports the
+diagnostics of the original text. Files are replaced atomically (temporary file
+plus rename, keeping permissions and symlinks); a read-only file, or one that
+changed after it was read, is left untouched and its original diagnostics are
+still reported. The fixed SQL is re-parsed before it is written; if it would no
+longer parse, or the file already has a syntax error, the file is left untouched.
+`--fix` / `--diff` cannot be combined with `--format json` or `--format sarif`.
 
 Rules with an autofix:
 

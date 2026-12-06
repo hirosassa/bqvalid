@@ -132,11 +132,12 @@ pub fn apply_fixes_counted<'a>(
     (result, accepted.len())
 }
 
-/// Unified diff of `old` -> `new` labelled with `path`; empty when equal.
+/// Unified diff of `old` -> `new` for `path`; empty when equal. Headers use the
+/// `a/<path>` / `b/<path>` form so the output feeds `git apply` and `patch -p1`.
 pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
     similar::TextDiff::from_lines(old, new)
         .unified_diff()
-        .header(path, path)
+        .header(&format!("a/{path}"), &format!("b/{path}"))
         .to_string()
 }
 
@@ -243,7 +244,7 @@ mod tests {
     #[test]
     fn unified_diff_shows_changes_and_is_empty_when_equal() {
         let diff = unified_diff("a.sql", "x\ny\n", "x\nz\n");
-        assert!(diff.contains("--- a.sql") && diff.contains("+++ a.sql"));
+        assert!(diff.contains("--- a/a.sql") && diff.contains("+++ b/a.sql"));
         assert!(diff.contains("-y") && diff.contains("+z"));
         assert!(unified_diff("a.sql", "x\n", "x\n").is_empty());
     }
