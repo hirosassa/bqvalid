@@ -105,3 +105,38 @@ fn fixing_the_same_file_twice_on_the_command_line_fixes_it_once() {
     );
     assert_eq!(fs::read_to_string(dir.path().join("q.sql")).unwrap(), FIXED);
 }
+
+#[test]
+fn diff_headers_are_applicable_however_the_path_is_spelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("q.sql");
+    fs::write(&file, DIRTY).unwrap();
+    let absolute = file.display().to_string();
+
+    for target in [".", "./q.sql", absolute.as_str()] {
+        let out = bqvalid(dir.path(), &["--diff", target]);
+
+        let stdout = String::from_utf8(out.stdout.clone()).unwrap();
+        assert!(
+            stdout.starts_with("--- a/q.sql\n+++ b/q.sql\n"),
+            "{target}: {stdout}"
+        );
+        let check = git_apply(dir.path(), "--check", &out.stdout);
+        assert!(
+            check.status.success(),
+            "{target}: {}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+    }
+}
+
+#[test]
+fn diff_on_stdin_is_an_explicit_error() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let out = bqvalid(dir.path(), &["--diff"]);
+
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--diff"));
+}

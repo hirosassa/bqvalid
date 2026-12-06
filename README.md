@@ -82,8 +82,9 @@ bqvalid --fix < query.sql     # stdin: fixed SQL on stdout
 In `--fix` / `--diff` mode stdout carries only the fixed SQL or the patch (with
 `a/<path>` / `b/<path>` headers); all diagnostics go to stderr.
 
-`--diff` never modifies files, even when combined with `--fix`, and reports the
-diagnostics of the original text. Files are replaced atomically (temporary file
+`--diff` needs file arguments (a patch for stdin could not be applied). It never
+modifies files, even when combined with `--fix`, and reports the diagnostics of
+the original text. Files are replaced atomically (temporary file
 plus rename, keeping permissions and symlinks); a read-only file, or one that
 changed after it was read, is left untouched and its original diagnostics are
 still reported. The fixed SQL is re-parsed before it is written; if it would no

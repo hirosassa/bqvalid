@@ -12,7 +12,7 @@ use rayon::prelude::*;
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Stdin, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use walkdir::{DirEntry, WalkDir};
 
@@ -88,6 +88,11 @@ impl Args {
     fn validate(&self) -> Result<(), String> {
         if self.fix_mode().is_some() && self.format != OutputFormat::Plain {
             return Err("--fix/--diff cannot be combined with --format json/sarif".to_string());
+        }
+        // A patch for stdin has no real path, so `git apply` / `patch` could not
+        // use it; fail loudly instead of printing something unusable.
+        if self.fix_mode() == Some(FixMode::Diff) && self.files.is_empty() {
+            return Err("--diff needs file arguments; it cannot be applied to stdin".to_string());
         }
         Ok(())
     }
@@ -233,6 +238,7 @@ fn apply_outcomes<O: Write, E: Write>(
     err: &mut E,
 ) -> io::Result<bool> {
     let mut write_failed = false;
+    let cwd = std::env::current_dir()?;
     for p in processed {
         let path = p.result.path.display().to_string();
         let Some(fixed) = &mut p.fixed else {
@@ -242,7 +248,10 @@ fn apply_outcomes<O: Write, E: Write>(
             continue;
         };
         match (mode, is_files) {
-            (FixMode::Diff, _) => write!(out, "{}", unified_diff(&path, &p.source, &fixed.sql))?,
+            (FixMode::Diff, _) => {
+                let patch_path = patch_path(&p.result.path, &cwd);
+                write!(out, "{}", unified_diff(&patch_path, &p.source, &fixed.sql))?;
+            }
             (FixMode::Write, false) => {
                 write!(out, "{}", fixed.sql)?;
                 p.result.diagnostics = std::mem::take(&mut fixed.remaining);
@@ -265,6 +274,31 @@ fn apply_outcomes<O: Write, E: Write>(
         }
     }
     Ok(write_failed)
+}
+
+/// The path to put in a patch header: relative to `cwd`, without `./` segments
+/// and with `/` separators, so `git apply` / `patch -p1` accept it however the
+/// file was named on the command line. A path outside `cwd` keeps its own
+/// components (minus the root), since no relative form exists.
+fn patch_path(path: &Path, cwd: &Path) -> String {
+    let resolved = if path.is_absolute() {
+        let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+        canonical
+            .strip_prefix(&cwd)
+            .unwrap_or(&canonical)
+            .to_path_buf()
+    } else {
+        path.to_path_buf()
+    };
+    resolved
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(part) => Some(part.to_string_lossy()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 enum Written {
@@ -1184,5 +1218,33 @@ where
                 "{args:?}"
             );
         }
+    }
+
+    #[test]
+    fn patch_path_is_relative_to_the_working_directory() {
+        let cwd = tempdir().unwrap();
+        let file = cwd.path().join("sub").join("q.sql");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "SELECT 1").unwrap();
+
+        assert_eq!(patch_path(Path::new("q.sql"), cwd.path()), "q.sql");
+        assert_eq!(patch_path(Path::new("./q.sql"), cwd.path()), "q.sql");
+        assert_eq!(
+            patch_path(Path::new("./sub/./q.sql"), cwd.path()),
+            "sub/q.sql"
+        );
+        assert_eq!(patch_path(&file, cwd.path()), "sub/q.sql");
+    }
+
+    #[test]
+    fn diff_on_stdin_is_rejected_because_it_cannot_be_applied() {
+        let stdin_diff = Args::try_parse_from(["bqvalid", "--diff"]).expect("parses");
+        assert!(stdin_diff.validate().is_err());
+        let stdin_fix_diff = Args::try_parse_from(["bqvalid", "--fix", "--diff"]).expect("parses");
+        assert!(stdin_fix_diff.validate().is_err());
+        let files_diff = Args::try_parse_from(["bqvalid", "--diff", "q.sql"]).expect("parses");
+        assert!(files_diff.validate().is_ok());
+        let stdin_fix = Args::try_parse_from(["bqvalid", "--fix"]).expect("parses");
+        assert!(stdin_fix.validate().is_ok());
     }
 }
