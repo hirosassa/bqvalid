@@ -1,7 +1,9 @@
 use crate::ast::NodeRef;
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::rules::helpers::{find_child_of_kind, has_child_of_kind, one_based_start};
+use crate::rules::helpers::{
+    find_child_of_kind, get_node_text, has_child_of_kind, one_based_start,
+};
 use crate::rules::rule::Rule;
 
 const RULE_ID: &str = "unnecessary_order_by";
@@ -31,9 +33,14 @@ impl Rule for UnnecessaryOrderBy {
 /// subquery) whose direct children are the `ASTOrderBy` / `ASTLimitOffset`; the
 /// top-level query is not a scope, so its trailing ORDER BY (which does have an
 /// effect) is left alone.
-fn scope_query_body<'a>(scope: &NodeRef<'a>) -> Option<(NodeRef<'a>, &'static str, &'static str)> {
+fn scope_query_body<'a>(
+    scope: &NodeRef<'a>,
+    sql: &str,
+) -> Option<(NodeRef<'a>, &'static str, &'static str)> {
     match scope.kind() {
-        "ASTQuery" if is_nested_query(scope) => Some((*scope, "ASTOrderBy", "ASTLimitOffset")),
+        "ASTQuery" if is_nested_query(scope) && !is_array_subquery(scope, sql) => {
+            Some((*scope, "ASTOrderBy", "ASTLimitOffset"))
+        }
         _ => None,
     }
 }
@@ -49,8 +56,21 @@ fn is_nested_query(query: &NodeRef<'_>) -> bool {
     })
 }
 
-fn check_unnecessary_order_by_in_scope(scope_node: &NodeRef<'_>, _sql: &str) -> Option<Diagnostic> {
-    let (query_body, order_by_kind, limit_kind) = scope_query_body(scope_node)?;
+/// True when the query is the body of an `ARRAY(SELECT ...)` expression. The
+/// array keeps the subquery's row order, so its ORDER BY is meaningful.
+fn is_array_subquery(query: &NodeRef<'_>, sql: &str) -> bool {
+    query
+        .parent()
+        .filter(|parent| parent.kind() == "ASTExpressionSubquery")
+        .is_some_and(|parent| {
+            get_node_text(&parent, sql)
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("array"))
+        })
+}
+
+fn check_unnecessary_order_by_in_scope(scope_node: &NodeRef<'_>, sql: &str) -> Option<Diagnostic> {
+    let (query_body, order_by_kind, limit_kind) = scope_query_body(scope_node, sql)?;
 
     if !has_child_of_kind(&query_body, limit_kind)
         && let Some(order_by_node) = find_child_of_kind(&query_body, order_by_kind)
@@ -184,6 +204,15 @@ order by id;
         let final_order_by = "SELECT id FROM t ORDER BY id";
         assert!(run_rule(&UnnecessaryOrderBy, cte_with_limit).is_empty());
         assert!(run_rule(&UnnecessaryOrderBy, final_order_by).is_empty());
+    }
+
+    #[rstest]
+    #[case("SELECT ARRAY(SELECT x FROM t ORDER BY x) AS xs")]
+    #[case("SELECT ARRAY(SELECT x FROM t ORDER BY x) AS xs FROM u")]
+    fn array_subquery_order_by_is_not_flagged(#[case] sql: &str) {
+        // ARRAY(subquery) preserves the subquery's row order, so its ORDER BY has
+        // an effect even without LIMIT.
+        assert!(run_rule(&UnnecessaryOrderBy, sql).is_empty());
     }
 
     #[test]
