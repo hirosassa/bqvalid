@@ -116,7 +116,9 @@ pub fn apply_fixes_counted<'a>(
 
     let mut accepted: Vec<&Fix> = Vec::new();
     for fix in ordered {
-        let valid = fix.edits.iter().all(|e| e.is_valid_for(sql)) && fix.is_self_consistent();
+        let valid = !fix.edits.is_empty()
+            && fix.edits.iter().all(|e| e.is_valid_for(sql))
+            && fix.is_self_consistent();
         if valid && !accepted.iter().any(|a| a.overlaps(fix)) {
             accepted.push(fix);
         }
@@ -264,6 +266,12 @@ mod tests {
             apply_fixes(sql, &[Fix::new(vec![edit])]),
             "(SELECT a FROM t -- note\n) UNION ALL SELECT b"
         );
+    }
+
+    #[test]
+    fn fix_without_edits_is_not_counted_as_applied() {
+        let empty = Fix::new(Vec::new());
+        assert_eq!(apply_fixes_counted("abc", [&empty]), ("abc".to_string(), 0));
     }
 
     #[test]
