@@ -116,7 +116,7 @@ fn check_unnecessary_order_by_in_scope(scope_node: &NodeRef<'_>, sql: &str) -> O
 mod tests {
     use super::*;
     use crate::fix::apply_fixes;
-    use crate::rules::helpers::{parse_sql, run_rule};
+    use crate::rules::helpers::run_rule;
     use rstest::rstest;
 
     /// Run the rule and apply every fix it offers.
@@ -323,7 +323,8 @@ order by id;
     #[test]
     fn fixed_sql_still_parses() {
         let sql = "WITH s AS (SELECT id FROM t ORDER BY id) SELECT * FROM s";
-        let _ = parse_sql(&fixed(sql));
+        let mut module = crate::build_module().unwrap();
+        assert!(crate::fix::parses_cleanly(&mut module, &fixed(sql)));
     }
 
     #[rstest]

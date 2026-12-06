@@ -98,11 +98,24 @@ impl Args {
 struct Analysis {
     diagnostics: Vec<Diagnostic>,
     fixed: Option<Fixed>,
+    skipped: Option<SkipReason>,
+}
+
+/// Why fixes were found but not applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkipReason {
+    /// The input already has a syntax error.
+    InvalidInput,
+    /// Applying the fixes would produce SQL that does not parse.
+    InvalidOutput,
 }
 
 struct Fixed {
     sql: String,
     count: usize,
+    /// Diagnostics of the original text (positions refer to it), which `--diff`
+    /// reports because it writes nothing and so resolves nothing.
+    original_diagnostics: Vec<Diagnostic>,
 }
 
 fn main() -> ExitCode {
@@ -129,15 +142,14 @@ fn main() -> ExitCode {
 
     // Both inputs converge on `Vec<FileResult>`; `show_paths` only distinguishes
     // the two in the plain format (files prefix the path, stdin does not).
-    let fix = fix_mode.is_some();
     let (processed, show_paths) = if args.files.is_empty() {
-        match analyse_stdin(&stdin, &ignore, fix) {
+        match analyse_stdin(&stdin, &ignore, fix_mode) {
             Some(processed) => (processed, false),
             None => return ExitCode::FAILURE,
         }
     } else {
         (
-            analyse_paths(collect_targets(args.files), &ignore, fix),
+            analyse_paths(collect_targets(args.files), &ignore, fix_mode),
             true,
         )
     };
@@ -155,7 +167,7 @@ fn main() -> ExitCode {
             Ok(failed) => write_failed = failed,
             Err(e) => {
                 eprintln!("Error writing output: {}", e);
-                return ExitCode::FAILURE;
+                write_failed = true;
             }
         }
     }
@@ -239,7 +251,11 @@ fn apply_outcomes<O: Write, E: Write>(
 /// Read SQL from stdin and analyse it as a single `<stdin>` result. Returns
 /// `None` (after logging to stderr) when the input cannot be read or the parser
 /// module fails to load, so the caller can exit with a failure code.
-fn analyse_stdin(stdin: &Stdin, ignore: &HashSet<String>, fix: bool) -> Option<Vec<Processed>> {
+fn analyse_stdin(
+    stdin: &Stdin,
+    ignore: &HashSet<String>,
+    mode: Option<FixMode>,
+) -> Option<Vec<Processed>> {
     let mut sql = String::new();
     let read_result = stdin.lock().read_to_string(&mut sql);
     if let Err(e) = read_result {
@@ -252,7 +268,7 @@ fn analyse_stdin(stdin: &Stdin, ignore: &HashSet<String>, fix: bool) -> Option<V
         PathBuf::from("<stdin>"),
         sql,
         ignore,
-        fix,
+        mode,
     )])
 }
 
@@ -262,9 +278,30 @@ fn process_sql(
     path: PathBuf,
     sql: String,
     ignore: &HashSet<String>,
-    fix: bool,
+    mode: Option<FixMode>,
 ) -> Processed {
-    let Analysis { diagnostics, fixed } = analyse_and_fix(module, &sql, ignore, fix);
+    let fix = mode.is_some();
+    let Analysis {
+        mut diagnostics,
+        mut fixed,
+        skipped,
+    } = analyse_and_fix(module, &sql, ignore, fix);
+    match skipped {
+        Some(SkipReason::InvalidInput) => eprintln!(
+            "{}: skipping autofix because the file has a syntax error",
+            path.display()
+        ),
+        Some(SkipReason::InvalidOutput) => eprintln!(
+            "{}: skipping autofix because the result would not parse cleanly",
+            path.display()
+        ),
+        None => {}
+    }
+    if mode == Some(FixMode::Diff)
+        && let Some(fixed) = fixed.as_mut()
+    {
+        diagnostics = std::mem::take(&mut fixed.original_diagnostics);
+    }
     Processed {
         result: FileResult {
             path,
@@ -329,14 +366,18 @@ fn new_module() -> Option<Module> {
 ///
 /// The `Module` is large, so it is boxed to keep the per-item closure state
 /// small.
-fn analyse_paths(paths: Vec<PathBuf>, ignore: &HashSet<String>, fix: bool) -> Vec<Processed> {
+fn analyse_paths(
+    paths: Vec<PathBuf>,
+    ignore: &HashSet<String>,
+    mode: Option<FixMode>,
+) -> Vec<Processed> {
     let mut processed: Vec<Processed> = paths
         .par_iter()
         .map_init(
             || new_module().map(Box::new),
             |module, path| match (fs::read_to_string(path), module.as_mut()) {
                 (Ok(sql), Some(module)) => {
-                    process_sql(module.as_mut(), path.clone(), sql, ignore, fix)
+                    process_sql(module.as_mut(), path.clone(), sql, ignore, mode)
                 }
                 (Ok(_), None) => Processed {
                     result: FileResult {
@@ -376,11 +417,13 @@ fn analyse_and_fix(
     fix: bool,
 ) -> Analysis {
     let diagnostics = analyse_sql_googlesql(module, sql, ignore);
+    let unfixed = |diagnostics, skipped| Analysis {
+        diagnostics,
+        fixed: None,
+        skipped,
+    };
     if !fix {
-        return Analysis {
-            diagnostics,
-            fixed: None,
-        };
+        return unfixed(diagnostics, None);
     }
     let fixes: Vec<Fix> = diagnostics
         .iter()
@@ -388,24 +431,24 @@ fn analyse_and_fix(
         .collect();
     let (fixed_sql, count) = apply_fixes_counted(sql, &fixes);
     if count == 0 {
-        return Analysis {
-            diagnostics,
-            fixed: None,
-        };
+        return unfixed(diagnostics, None);
     }
     if !parses_cleanly(module, &fixed_sql) {
-        eprintln!("Warning: skipping autofix because the result would not parse cleanly");
-        return Analysis {
-            diagnostics,
-            fixed: None,
+        let reason = if parses_cleanly(module, sql) {
+            SkipReason::InvalidOutput
+        } else {
+            SkipReason::InvalidInput
         };
+        return unfixed(diagnostics, Some(reason));
     }
     Analysis {
         diagnostics: analyse_sql_googlesql(module, &fixed_sql, ignore),
         fixed: Some(Fixed {
             sql: fixed_sql,
             count,
+            original_diagnostics: diagnostics,
         }),
+        skipped: None,
     }
 }
 
@@ -651,7 +694,7 @@ where
             dir.path().join("b.sql"),
         ];
 
-        let results = analyse_paths(paths, &HashSet::new(), false);
+        let results = analyse_paths(paths, &HashSet::new(), None);
 
         let ordered: Vec<PathBuf> = results.iter().map(|r| r.result.path.clone()).collect();
         let mut expected = ordered.clone();
@@ -671,7 +714,7 @@ where
         let dir = tempdir().unwrap();
         let missing = dir.path().join("does_not_exist.sql");
 
-        let results = analyse_paths(vec![missing.clone()], &HashSet::new(), false);
+        let results = analyse_paths(vec![missing.clone()], &HashSet::new(), None);
 
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].result.path, missing);
@@ -853,7 +896,7 @@ where
         let dir = tempdir().unwrap();
         let path = dir.path().join("q.sql");
         fs::write(&path, DIRTY).unwrap();
-        let processed = analyse_paths(vec![path.clone()], &HashSet::new(), true);
+        let processed = analyse_paths(vec![path.clone()], &HashSet::new(), Some(FixMode::Write));
         let (mut out, mut err) = (Vec::new(), Vec::new());
 
         let failed = apply_outcomes(&processed, FixMode::Write, true, &mut out, &mut err).unwrap();
@@ -873,7 +916,7 @@ where
         let dir = tempdir().unwrap();
         let path = dir.path().join("q.sql");
         fs::write(&path, DIRTY).unwrap();
-        let processed = analyse_paths(vec![path.clone()], &HashSet::new(), true);
+        let processed = analyse_paths(vec![path.clone()], &HashSet::new(), Some(FixMode::Diff));
         let (mut out, mut err) = (Vec::new(), Vec::new());
 
         apply_outcomes(&processed, FixMode::Diff, true, &mut out, &mut err).unwrap();
@@ -885,6 +928,23 @@ where
             "{out}"
         );
         assert!(out.contains("+WITH s AS (SELECT id FROM t)"), "{out}");
+        // Nothing was written, so the original issues must still be reported
+        // (otherwise `--diff` would exit 0 in CI while problems remain).
+        let rules: Vec<_> = processed[0]
+            .result
+            .diagnostics
+            .iter()
+            .map(|d| d.rule_id())
+            .collect();
+        assert!(rules.contains(&"unnecessary_order_by"), "{rules:?}");
+    }
+
+    #[test]
+    fn skip_reason_distinguishes_bad_input_from_bad_output() {
+        let mut module = new_module().expect("googlesql module builds");
+        let sql = format!("{DIRTY};\nSELECT FROM WHERE");
+        let analysis = analyse_and_fix(&mut module, &sql, &HashSet::new(), true);
+        assert_eq!(analysis.skipped, Some(SkipReason::InvalidInput));
     }
 
     #[test]
@@ -896,7 +956,7 @@ where
                 PathBuf::from("<stdin>"),
                 sql.to_string(),
                 &HashSet::new(),
-                true,
+                Some(FixMode::Write),
             )];
             let mut out = Vec::new();
             apply_outcomes(&processed, FixMode::Write, false, &mut out, &mut Vec::new()).unwrap();
