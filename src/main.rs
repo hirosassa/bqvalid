@@ -248,11 +248,16 @@ fn apply_outcomes<O: Write, E: Write>(
                 write!(out, "{}", fixed.sql)?;
                 p.result.diagnostics = std::mem::take(&mut fixed.remaining);
             }
-            (FixMode::Write, true) => match fs::write(&p.result.path, &fixed.sql) {
-                Ok(()) => {
+            (FixMode::Write, true) => match write_fixed(&p.result.path, &p.source, &fixed.sql) {
+                Ok(Written::Done) => {
                     writeln!(err, "{}: fixed {} issue(s)", path, fixed.count)?;
                     p.result.diagnostics = std::mem::take(&mut fixed.remaining);
                 }
+                Ok(Written::Changed) => writeln!(
+                    err,
+                    "{}: Warning: file changed since it was read; skipping autofix",
+                    path
+                )?,
                 Err(e) => {
                     writeln!(err, "{}: Error writing file: {}", path, e)?;
                     write_failed = true;
@@ -261,6 +266,42 @@ fn apply_outcomes<O: Write, E: Write>(
         }
     }
     Ok(write_failed)
+}
+
+enum Written {
+    Done,
+    /// The file no longer holds the text that was analysed, so it was left alone.
+    Changed,
+}
+
+/// Replace `path` with `fixed` atomically: write a temporary file in the same
+/// directory and rename it over the target, so an interrupted run cannot leave a
+/// truncated file. `original` is the text the fix was computed from; if the file
+/// has changed since, nothing is written (a small window remains between this
+/// check and the rename).
+///
+/// The target is resolved through symlinks so a link stays a link, and the
+/// original file's permissions carry over to the replacement. Read-only files
+/// are refused, as a rename would otherwise bypass the file's own permissions.
+fn write_fixed(path: &Path, original: &str, fixed: &str) -> io::Result<Written> {
+    let target = fs::canonicalize(path)?;
+    let permissions = fs::metadata(&target)?.permissions();
+    if permissions.readonly() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "file is read-only",
+        ));
+    }
+    if fs::read_to_string(&target)? != original {
+        return Ok(Written::Changed);
+    }
+    let dir = target.parent().unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    temp.write_all(fixed.as_bytes())?;
+    temp.as_file().set_permissions(permissions)?;
+    temp.as_file().sync_all()?;
+    temp.persist(&target).map_err(|e| e.error)?;
+    Ok(Written::Done)
 }
 
 /// Read SQL from stdin and analyse it as a single `<stdin>` result. Returns
@@ -1034,5 +1075,90 @@ where
             .map(|d| d.rule_id())
             .collect();
         assert!(rules.contains(&"unnecessary_order_by"), "{rules:?}");
+    }
+
+    #[test]
+    fn file_changed_after_reading_is_not_overwritten() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.sql");
+        fs::write(&path, DIRTY).unwrap();
+        let mut processed =
+            analyse_paths(vec![path.clone()], &HashSet::new(), Some(FixMode::Write));
+        // Someone edits the file between the analysis and the write-back.
+        let edited = format!("{DIRTY}\n-- edited meanwhile\n");
+        fs::write(&path, &edited).unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+
+        apply_outcomes(&mut processed, FixMode::Write, true, &mut out, &mut err).unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("changed") && err.contains("a.sql"), "{err}");
+        let rules: Vec<_> = processed[0]
+            .result
+            .diagnostics
+            .iter()
+            .map(|d| d.rule_id())
+            .collect();
+        assert!(rules.contains(&"unnecessary_order_by"), "{rules:?}");
+    }
+
+    #[test]
+    fn atomic_write_leaves_no_temp_files_and_keeps_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.sql");
+        fs::write(&path, DIRTY).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let mut processed =
+            analyse_paths(vec![path.clone()], &HashSet::new(), Some(FixMode::Write));
+
+        apply_outcomes(
+            &mut processed,
+            FixMode::Write,
+            true,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), FIXED);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, vec![std::ffi::OsString::from("a.sql")]);
+    }
+
+    #[test]
+    fn writing_through_a_symlink_keeps_the_link() {
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("real.sql");
+        let link = dir.path().join("link.sql");
+        fs::write(&real, DIRTY).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let mut processed =
+            analyse_paths(vec![link.clone()], &HashSet::new(), Some(FixMode::Write));
+
+        apply_outcomes(
+            &mut processed,
+            FixMode::Write,
+            true,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&real).unwrap(), FIXED);
     }
 }
