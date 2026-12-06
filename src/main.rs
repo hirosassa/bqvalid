@@ -1,7 +1,7 @@
 use bqvalid::ast::Ast;
 use bqvalid::config::{self, Config};
 use bqvalid::diagnostic::Diagnostic;
-use bqvalid::fix::{apply_fixes_counted, parses_cleanly, unified_diff};
+use bqvalid::fix::{apply_fixes_counted, unified_diff};
 use bqvalid::output::{self, FileResult, OutputFormat};
 use bqvalid::rules::{known_rule_ids, run_rules_ignoring};
 use clap::Parser;
@@ -393,46 +393,48 @@ fn analyse_paths(
     processed
 }
 
-/// Analyse `sql`; with `fix`, apply every available autofix and re-analyse the
-/// result so the returned diagnostics are those that remain.
+/// Analyse `sql`; with a fix mode, apply every available autofix.
 ///
 /// The fixed SQL is only accepted when it still parses cleanly: a fix that would
 /// break the script (or any script that already has a syntax error) is left
-/// untouched rather than risk corrupting the input.
+/// untouched rather than risk corrupting the input. Each text is parsed exactly
+/// once: the fixed text's single parse both validates it and yields the
+/// diagnostics that remain.
 fn analyse_and_fix(
     module: &mut Module,
     sql: &str,
     ignore: &HashSet<String>,
     mode: Option<FixMode>,
 ) -> Analysis {
-    let diagnostics = analyse_sql_googlesql(module, sql, ignore);
+    let original = scan(module, sql, ignore, true);
     let unfixed = |diagnostics, skipped| Analysis {
         diagnostics,
         fixed: None,
         skipped,
     };
     if mode.is_none() {
-        return unfixed(diagnostics, None);
+        return unfixed(original.diagnostics, None);
     }
     let (fixed_sql, count) =
-        apply_fixes_counted(sql, diagnostics.iter().filter_map(Diagnostic::fix));
+        apply_fixes_counted(sql, original.diagnostics.iter().filter_map(Diagnostic::fix));
     if count == 0 {
-        return unfixed(diagnostics, None);
+        return unfixed(original.diagnostics, None);
     }
-    if !parses_cleanly(module, &fixed_sql) {
-        let reason = if parses_cleanly(module, sql) {
+    let after = scan(module, &fixed_sql, ignore, false);
+    if !after.syntax_ok {
+        let reason = if original.syntax_ok {
             SkipReason::InvalidOutput
         } else {
             SkipReason::InvalidInput
         };
-        return unfixed(diagnostics, Some(reason));
+        return unfixed(original.diagnostics, Some(reason));
     }
     // `--diff` writes nothing, so the original diagnostics (with original
-    // positions) are what remains; only `--fix` re-analyses the fixed text.
+    // positions) are what remains; only `--fix` reports the fixed text's.
     let diagnostics = if mode == Some(FixMode::Write) {
-        analyse_sql_googlesql(module, &fixed_sql, ignore)
+        after.diagnostics
     } else {
-        diagnostics
+        original.diagnostics
     };
     Analysis {
         diagnostics,
@@ -444,27 +446,38 @@ fn analyse_and_fix(
     }
 }
 
+/// The result of parsing and linting one script.
+struct Scan {
+    diagnostics: Vec<Diagnostic>,
+    /// False when the script did not parse completely.
+    syntax_ok: bool,
+}
+
 /// Analyse `sql` with the googlesql (ZetaSQL) backend.
 ///
 /// ZetaSQL parses one statement at a time and cannot recover past a syntax
 /// error, so `parse_statements` returns every statement it parsed before
 /// stopping plus the error that stopped it. We run the rules over each parsed
 /// statement (byte offsets are relative to the whole script, so positions stay
-/// correct) and report the halting error, if any, to stderr, still emitting
-/// diagnostics for the statements it could parse.
-fn analyse_sql_googlesql(
-    module: &mut Module,
-    sql: &str,
-    ignore: &HashSet<String>,
-) -> Vec<Diagnostic> {
+/// correct) and, when `report_errors` is set, report the halting error to
+/// stderr, still emitting diagnostics for the statements it could parse.
+fn scan(module: &mut Module, sql: &str, ignore: &HashSet<String>, report_errors: bool) -> Scan {
     let parsed = match module.parse_statements(sql) {
         Ok(parsed) => parsed,
         Err(e) => {
-            eprintln!("Error parsing SQL input: {}", e);
-            return Vec::new();
+            if report_errors {
+                eprintln!("Error parsing SQL input: {}", e);
+            }
+            return Scan {
+                diagnostics: Vec::new(),
+                syntax_ok: false,
+            };
         }
     };
-    if let Some(error) = parsed.error() {
+    let syntax_ok = parsed.error().is_none();
+    if let Some(error) = parsed.error()
+        && report_errors
+    {
         eprintln!("Error parsing SQL input: {}", error);
     }
 
@@ -473,7 +486,10 @@ fn analyse_sql_googlesql(
         let ast = Ast::from_googlesql_root(statement.root(), sql);
         diagnostics.extend(run_rules_ignoring(&ast, sql, ignore));
     }
-    diagnostics
+    Scan {
+        diagnostics,
+        syntax_ok,
+    }
 }
 
 /// Resolve the effective set of ignored rule ids from the config file and CLI.
@@ -523,8 +539,17 @@ mod tests {
     use std::fs::{self, File};
     use tempfile::tempdir;
 
+    /// Diagnostics for `sql`, reporting parse errors to stderr.
+    fn analyse_sql_googlesql(
+        module: &mut Module,
+        sql: &str,
+        ignore: &HashSet<String>,
+    ) -> Vec<Diagnostic> {
+        scan(module, sql, ignore, true).diagnostics
+    }
+
     /// Build a googlesql module and run the full rule set over `sql`, mirroring
-    /// how the binary drives `analyse_sql_googlesql`.
+    /// how the binary drives `scan`.
     fn analyse(sql: &str) -> Vec<Diagnostic> {
         let mut module = new_module().expect("googlesql module builds");
         analyse_sql_googlesql(&mut module, sql, &HashSet::new())
