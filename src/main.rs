@@ -1,7 +1,7 @@
 use bqvalid::ast::Ast;
 use bqvalid::config::{self, Config};
 use bqvalid::diagnostic::Diagnostic;
-use bqvalid::fix::{Fix, apply_fixes_counted, parses_cleanly, unified_diff};
+use bqvalid::fix::{apply_fixes_counted, parses_cleanly, unified_diff};
 use bqvalid::output::{self, FileResult, OutputFormat};
 use bqvalid::rules::{known_rule_ids, run_rules_ignoring};
 use clap::Parser;
@@ -113,9 +113,6 @@ enum SkipReason {
 struct Fixed {
     sql: String,
     count: usize,
-    /// Diagnostics of the original text (positions refer to it), which `--diff`
-    /// reports because it writes nothing and so resolves nothing.
-    original_diagnostics: Vec<Diagnostic>,
 }
 
 fn main() -> ExitCode {
@@ -176,25 +173,19 @@ fn main() -> ExitCode {
     // When stdout carries fixed SQL (stdin + --fix), lint diagnostics move to
     // stderr so the stream stays valid SQL.
     let diagnostics_to_stderr = fix_mode == Some(FixMode::Write) && !show_paths;
-    let emitted = if diagnostics_to_stderr {
-        output::emit(
-            &results,
-            args.format,
-            get_version(),
-            show_paths,
-            &mut io::stderr(),
-            &mut err,
-        )
+    let mut sink: Box<dyn Write> = if diagnostics_to_stderr {
+        Box::new(io::stderr())
     } else {
-        output::emit(
-            &results,
-            args.format,
-            get_version(),
-            show_paths,
-            &mut io::stdout().lock(),
-            &mut err,
-        )
+        Box::new(io::stdout().lock())
     };
+    let emitted = output::emit(
+        &results,
+        args.format,
+        get_version(),
+        show_paths,
+        &mut sink,
+        &mut err,
+    );
     match emitted {
         Ok(has_problem) if has_problem || write_failed => ExitCode::FAILURE,
         Ok(_) => ExitCode::SUCCESS,
@@ -212,6 +203,17 @@ struct Processed {
     /// for echoing stdin back unchanged when nothing needed fixing.
     source: String,
     fixed: Option<Fixed>,
+}
+
+impl Processed {
+    /// A result with no fix, for inputs that were not (or could not be) analysed.
+    const fn unfixed(result: FileResult) -> Self {
+        Self {
+            result,
+            source: String::new(),
+            fixed: None,
+        }
+    }
 }
 
 /// Act on the computed fixes: write files / print fixed stdin SQL (`Write`) or
@@ -282,10 +284,10 @@ fn process_sql(
 ) -> Processed {
     let fix = mode.is_some();
     let Analysis {
-        mut diagnostics,
-        mut fixed,
+        diagnostics,
+        fixed,
         skipped,
-    } = analyse_and_fix(module, &sql, ignore, fix);
+    } = analyse_and_fix(module, &sql, ignore, mode);
     match skipped {
         Some(SkipReason::InvalidInput) => eprintln!(
             "{}: skipping autofix because the file has a syntax error",
@@ -296,11 +298,6 @@ fn process_sql(
             path.display()
         ),
         None => {}
-    }
-    if mode == Some(FixMode::Diff)
-        && let Some(fixed) = fixed.as_mut()
-    {
-        diagnostics = std::mem::take(&mut fixed.original_diagnostics);
     }
     Processed {
         result: FileResult {
@@ -379,24 +376,16 @@ fn analyse_paths(
                 (Ok(sql), Some(module)) => {
                     process_sql(module.as_mut(), path.clone(), sql, ignore, mode)
                 }
-                (Ok(_), None) => Processed {
-                    result: FileResult {
-                        path: path.clone(),
-                        diagnostics: Vec::new(),
-                        read_error: None,
-                    },
-                    source: String::new(),
-                    fixed: None,
-                },
-                (Err(e), _) => Processed {
-                    result: FileResult {
-                        path: path.clone(),
-                        diagnostics: Vec::new(),
-                        read_error: Some(e.to_string()),
-                    },
-                    source: String::new(),
-                    fixed: None,
-                },
+                (Ok(_), None) => Processed::unfixed(FileResult {
+                    path: path.clone(),
+                    diagnostics: Vec::new(),
+                    read_error: None,
+                }),
+                (Err(e), _) => Processed::unfixed(FileResult {
+                    path: path.clone(),
+                    diagnostics: Vec::new(),
+                    read_error: Some(e.to_string()),
+                }),
             },
         )
         .collect();
@@ -414,7 +403,7 @@ fn analyse_and_fix(
     module: &mut Module,
     sql: &str,
     ignore: &HashSet<String>,
-    fix: bool,
+    mode: Option<FixMode>,
 ) -> Analysis {
     let diagnostics = analyse_sql_googlesql(module, sql, ignore);
     let unfixed = |diagnostics, skipped| Analysis {
@@ -422,14 +411,11 @@ fn analyse_and_fix(
         fixed: None,
         skipped,
     };
-    if !fix {
+    if mode.is_none() {
         return unfixed(diagnostics, None);
     }
-    let fixes: Vec<Fix> = diagnostics
-        .iter()
-        .filter_map(|d| d.fix().cloned())
-        .collect();
-    let (fixed_sql, count) = apply_fixes_counted(sql, &fixes);
+    let (fixed_sql, count) =
+        apply_fixes_counted(sql, diagnostics.iter().filter_map(Diagnostic::fix));
     if count == 0 {
         return unfixed(diagnostics, None);
     }
@@ -441,12 +427,18 @@ fn analyse_and_fix(
         };
         return unfixed(diagnostics, Some(reason));
     }
+    // `--diff` writes nothing, so the original diagnostics (with original
+    // positions) are what remains; only `--fix` re-analyses the fixed text.
+    let diagnostics = if mode == Some(FixMode::Write) {
+        analyse_sql_googlesql(module, &fixed_sql, ignore)
+    } else {
+        diagnostics
+    };
     Analysis {
-        diagnostics: analyse_sql_googlesql(module, &fixed_sql, ignore),
+        diagnostics,
         fixed: Some(Fixed {
             sql: fixed_sql,
             count,
-            original_diagnostics: diagnostics,
         }),
         skipped: None,
     }
@@ -860,7 +852,7 @@ where
     #[test]
     fn analyse_and_fix_applies_fixes_and_reports_remaining_diagnostics() {
         let mut module = new_module().expect("googlesql module builds");
-        let analysis = analyse_and_fix(&mut module, DIRTY, &HashSet::new(), true);
+        let analysis = analyse_and_fix(&mut module, DIRTY, &HashSet::new(), Some(FixMode::Write));
         let fixed = analysis.fixed.expect("a fix is applied");
         assert_eq!((fixed.sql.as_str(), fixed.count), (FIXED, 1));
         // use_current_date has no autofix, so exactly that diagnostic remains.
@@ -871,14 +863,14 @@ where
     #[test]
     fn analyse_and_fix_is_idempotent() {
         let mut module = new_module().expect("googlesql module builds");
-        let again = analyse_and_fix(&mut module, FIXED, &HashSet::new(), true);
+        let again = analyse_and_fix(&mut module, FIXED, &HashSet::new(), Some(FixMode::Write));
         assert!(again.fixed.is_none());
     }
 
     #[test]
     fn analyse_and_fix_without_fix_flag_leaves_sql_alone() {
         let mut module = new_module().expect("googlesql module builds");
-        let analysis = analyse_and_fix(&mut module, DIRTY, &HashSet::new(), false);
+        let analysis = analyse_and_fix(&mut module, DIRTY, &HashSet::new(), None);
         assert!(analysis.fixed.is_none());
         assert_eq!(analysis.diagnostics.len(), 2);
     }
@@ -887,7 +879,7 @@ where
     fn analyse_and_fix_leaves_scripts_with_syntax_errors_untouched() {
         let mut module = new_module().expect("googlesql module builds");
         let sql = format!("{DIRTY};\nSELECT FROM WHERE");
-        let analysis = analyse_and_fix(&mut module, &sql, &HashSet::new(), true);
+        let analysis = analyse_and_fix(&mut module, &sql, &HashSet::new(), Some(FixMode::Write));
         assert!(analysis.fixed.is_none());
     }
 
@@ -943,7 +935,7 @@ where
     fn skip_reason_distinguishes_bad_input_from_bad_output() {
         let mut module = new_module().expect("googlesql module builds");
         let sql = format!("{DIRTY};\nSELECT FROM WHERE");
-        let analysis = analyse_and_fix(&mut module, &sql, &HashSet::new(), true);
+        let analysis = analyse_and_fix(&mut module, &sql, &HashSet::new(), Some(FixMode::Write));
         assert_eq!(analysis.skipped, Some(SkipReason::InvalidInput));
     }
 

@@ -107,8 +107,11 @@ pub fn apply_fixes(sql: &str, fixes: &[Fix]) -> String {
 
 /// Like [`apply_fixes`], also returning how many fixes were actually applied
 /// (skipped overlapping or invalid fixes are not counted).
-pub fn apply_fixes_counted(sql: &str, fixes: &[Fix]) -> (String, usize) {
-    let mut ordered: Vec<&Fix> = fixes.iter().collect();
+pub fn apply_fixes_counted<'a>(
+    sql: &str,
+    fixes: impl IntoIterator<Item = &'a Fix>,
+) -> (String, usize) {
+    let mut ordered: Vec<&Fix> = fixes.into_iter().collect();
     ordered.sort_by_key(|fix| fix.start());
 
     let mut accepted: Vec<&Fix> = Vec::new();
