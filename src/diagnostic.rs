@@ -1,3 +1,4 @@
+use crate::fix::Fix;
 use std::fmt::Display;
 
 /// Severity of a diagnostic.
@@ -21,6 +22,7 @@ pub struct Diagnostic {
     row: usize,
     col: usize,
     message: String,
+    fix: Option<Fix>,
 }
 
 impl Diagnostic {
@@ -37,7 +39,19 @@ impl Diagnostic {
             row,
             col,
             message,
+            fix: None,
         }
+    }
+
+    /// Attach an autofix to this diagnostic.
+    #[must_use]
+    pub fn with_fix(mut self, fix: Fix) -> Self {
+        self.fix = Some(fix);
+        self
+    }
+
+    pub const fn fix(&self) -> Option<&Fix> {
+        self.fix.as_ref()
     }
 
     pub const fn rule_id(&self) -> &'static str {
@@ -70,6 +84,15 @@ impl Display for Diagnostic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fix_is_absent_until_attached() {
+        let d = Diagnostic::new("r", Severity::Warning, 1, 1, "m".to_string());
+        assert!(d.fix().is_none());
+        let fix = Fix::new(vec![crate::fix::Edit::delete(0..1)]);
+        let d = d.with_fix(fix.clone());
+        assert_eq!(d.fix(), Some(&fix));
+    }
 
     #[test]
     fn accessors_return_the_constructed_values() {
