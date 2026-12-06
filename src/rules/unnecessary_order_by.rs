@@ -325,4 +325,24 @@ order by id;
         let sql = "WITH s AS (SELECT id FROM t ORDER BY id) SELECT * FROM s";
         let _ = parse_sql(&fixed(sql));
     }
+
+    #[rstest]
+    #[case("SELECT ARRAY(SELECT x FROM t ORDER BY x) AS xs")]
+    #[case("SELECT ARRAY /* c */ (SELECT x FROM t ORDER BY x) AS xs")]
+    #[case("SELECT ARRAY -- c\n (SELECT x FROM t ORDER BY x) AS xs")]
+    #[case("SELECT ARRAY\n(SELECT x FROM t ORDER BY x) AS xs")]
+    #[case("SELECT array (SELECT x FROM t ORDER BY x) AS xs")]
+    fn fix_never_removes_an_array_subquery_order_by(#[case] sql: &str) {
+        // The result would still parse, so the post-fix parse check cannot catch
+        // this: removing it silently changes the array's element order.
+        assert_eq!(fixed(sql), sql);
+    }
+
+    #[test]
+    fn fix_still_removes_scalar_subquery_order_by() {
+        assert_eq!(
+            fixed("SELECT (SELECT x FROM t ORDER BY x) AS v"),
+            "SELECT (SELECT x FROM t) AS v"
+        );
+    }
 }
