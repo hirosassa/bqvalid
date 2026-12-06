@@ -79,6 +79,12 @@ impl Fix {
 /// character, is skipped. The accepted edits are applied back to front so
 /// earlier offsets stay valid.
 pub fn apply_fixes(sql: &str, fixes: &[Fix]) -> String {
+    apply_fixes_counted(sql, fixes).0
+}
+
+/// Like [`apply_fixes`], also returning how many fixes were actually applied
+/// (skipped overlapping or invalid fixes are not counted).
+pub fn apply_fixes_counted(sql: &str, fixes: &[Fix]) -> (String, usize) {
     let mut ordered: Vec<&Fix> = fixes.iter().collect();
     ordered.sort_by_key(|fix| fix.start());
 
@@ -100,7 +106,15 @@ pub fn apply_fixes(sql: &str, fixes: &[Fix]) -> String {
     for edit in edits {
         result.replace_range(edit.byte_range.clone(), &edit.replacement);
     }
-    result
+    (result, accepted.len())
+}
+
+/// Unified diff of `old` -> `new` labelled with `path`; empty when equal.
+pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
+    similar::TextDiff::from_lines(old, new)
+        .unified_diff()
+        .header(path, path)
+        .to_string()
 }
 
 /// True when `sql` parses as a complete script without a syntax error. Used to
@@ -192,6 +206,23 @@ mod tests {
         let start = sql.find("order").unwrap();
         let edit = Edit::delete_with_leading_whitespace(sql, start..start + "order by x".len());
         assert_eq!(apply_fixes(sql, &[Fix::new(vec![edit])]), "from t\n)");
+    }
+
+    #[test]
+    fn counted_reports_only_applied_fixes() {
+        let fixes = [replace(0..3, ""), replace(2..4, ""), replace(5..6, "")];
+        assert_eq!(
+            apply_fixes_counted("abcdefg", &fixes),
+            ("deg".to_string(), 2)
+        );
+    }
+
+    #[test]
+    fn unified_diff_shows_changes_and_is_empty_when_equal() {
+        let diff = unified_diff("a.sql", "x\ny\n", "x\nz\n");
+        assert!(diff.contains("--- a.sql") && diff.contains("+++ a.sql"));
+        assert!(diff.contains("-y") && diff.contains("+z"));
+        assert!(unified_diff("a.sql", "x\n", "x\n").is_empty());
     }
 
     #[test]

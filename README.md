@@ -67,6 +67,29 @@ bqvalid --format sarif sql/   # SARIF 2.1.0, e.g. for GitHub code scanning
 Lint diagnostics go to stdout; the tool's own errors (unreadable files, parse
 failures) go to stderr, so either format can be piped cleanly.
 
+### Autofix
+
+`--fix` rewrites files in place for the rules that can be fixed automatically,
+and prints how many issues it fixed per file to stderr. Diagnostics that remain
+after fixing are reported as usual and still make the exit code non-zero.
+
+```shell
+bqvalid --fix sql/            # rewrite files in place
+bqvalid --diff sql/           # show the changes as a unified diff, write nothing
+bqvalid --fix < query.sql     # stdin: fixed SQL on stdout, diagnostics on stderr
+```
+
+`--diff` never modifies files, even when combined with `--fix`. The fixed SQL is
+re-parsed before it is written; if it would no longer parse, or the file already
+has a syntax error, the file is left untouched. `--fix` / `--diff` cannot be
+combined with `--format json` or `--format sarif`.
+
+Rules with an autofix:
+
+| Rule | Fix |
+| --- | --- |
+| `unnecessary_order_by` | Removes the `ORDER BY` clause |
+
 ### Ignoring rules
 
 Every rule is enabled by default. You can suppress individual rules by their
