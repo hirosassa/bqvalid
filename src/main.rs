@@ -104,6 +104,8 @@ struct Analysis {
     diagnostics: Vec<Diagnostic>,
     fixed: Option<Fixed>,
     skipped: Option<SkipReason>,
+    /// The error that stopped parsing the text as given, if any.
+    parse_error: Option<String>,
 }
 
 /// Why fixes were found but not applied.
@@ -113,6 +115,15 @@ enum SkipReason {
     InvalidInput,
     /// Applying the fixes would produce SQL that does not parse.
     InvalidOutput,
+}
+
+impl SkipReason {
+    const fn explanation(self) -> &'static str {
+        match self {
+            Self::InvalidInput => "the file has a syntax error",
+            Self::InvalidOutput => "the result would not parse cleanly",
+        }
+    }
 }
 
 struct Fixed {
@@ -160,7 +171,14 @@ fn main() -> ExitCode {
     };
 
     let mut err = io::stderr().lock();
-    let mut write_failed = false;
+    // Emitted here, in path order, rather than from the worker threads, so the
+    // stderr order does not depend on scheduling.
+    // A failing stderr must not stop the stdout write below, which may carry the
+    // only copy of the fixed SQL.
+    let mut write_failed = processed
+        .iter()
+        .flat_map(|p| &p.notes)
+        .any(|note| writeln!(err, "{}", note).is_err());
     if let Some(mode) = fix_mode {
         match apply_outcomes(
             &mut processed,
@@ -210,6 +228,9 @@ struct Processed {
     /// for echoing stdin back unchanged when nothing needed fixing.
     source: String,
     fixed: Option<Fixed>,
+    /// Per-file stderr messages (parse error, skipped autofix) in emission
+    /// order, collected so they can be printed after the results are sorted.
+    notes: Vec<String>,
 }
 
 impl Processed {
@@ -219,6 +240,7 @@ impl Processed {
             result,
             source: String::new(),
             fixed: None,
+            notes: Vec::new(),
         }
     }
 }
@@ -374,17 +396,22 @@ fn process_sql(
         diagnostics,
         fixed,
         skipped,
+        parse_error,
     } = analyse_and_fix(module, &sql, ignore, mode);
-    match skipped {
-        Some(SkipReason::InvalidInput) => eprintln!(
-            "{}: skipping autofix because the file has a syntax error",
-            path.display()
-        ),
-        Some(SkipReason::InvalidOutput) => eprintln!(
-            "{}: skipping autofix because the result would not parse cleanly",
-            path.display()
-        ),
-        None => {}
+    let mut notes = Vec::new();
+    if let Some(error) = parse_error {
+        notes.push(format!(
+            "{}: Error parsing SQL input: {}",
+            path.display(),
+            error
+        ));
+    }
+    if let Some(reason) = skipped {
+        notes.push(format!(
+            "{}: skipping autofix because {}",
+            path.display(),
+            reason.explanation()
+        ));
     }
     Processed {
         result: FileResult {
@@ -394,6 +421,7 @@ fn process_sql(
         },
         source: if fix { sql } else { String::new() },
         fixed,
+        notes,
     }
 }
 
@@ -497,11 +525,13 @@ fn analyse_and_fix(
     ignore: &HashSet<String>,
     mode: Option<FixMode>,
 ) -> Analysis {
-    let original = scan(module, sql, ignore, true);
-    let unfixed = |diagnostics, skipped| Analysis {
+    let original = scan(module, sql, ignore);
+    let mut parse_error = original.error;
+    let mut unfixed = |diagnostics, skipped| Analysis {
         diagnostics,
         fixed: None,
         skipped,
+        parse_error: parse_error.take(),
     };
     if mode.is_none() {
         return unfixed(original.diagnostics, None);
@@ -511,7 +541,7 @@ fn analyse_and_fix(
     if count == 0 {
         return unfixed(original.diagnostics, None);
     }
-    let after = scan(module, &fixed_sql, ignore, false);
+    let after = scan(module, &fixed_sql, ignore);
     if !after.syntax_ok {
         let reason = if original.syntax_ok {
             SkipReason::InvalidOutput
@@ -534,6 +564,7 @@ fn analyse_and_fix(
             remaining,
         }),
         skipped: None,
+        parse_error,
     }
 }
 
@@ -542,6 +573,8 @@ struct Scan {
     diagnostics: Vec<Diagnostic>,
     /// False when the script did not parse completely.
     syntax_ok: bool,
+    /// The error that halted parsing, if any.
+    error: Option<String>,
 }
 
 /// Analyse `sql` with the googlesql (ZetaSQL) backend.
@@ -550,27 +583,21 @@ struct Scan {
 /// error, so `parse_statements` returns every statement it parsed before
 /// stopping plus the error that stopped it. We run the rules over each parsed
 /// statement (byte offsets are relative to the whole script, so positions stay
-/// correct) and, when `report_errors` is set, report the halting error to
-/// stderr, still emitting diagnostics for the statements it could parse.
-fn scan(module: &mut Module, sql: &str, ignore: &HashSet<String>, report_errors: bool) -> Scan {
+/// correct) and return the halting error alongside the diagnostics for the
+/// statements it could parse. Reporting the error is left to the caller.
+fn scan(module: &mut Module, sql: &str, ignore: &HashSet<String>) -> Scan {
     let parsed = match module.parse_statements(sql) {
         Ok(parsed) => parsed,
         Err(e) => {
-            if report_errors {
-                eprintln!("Error parsing SQL input: {}", e);
-            }
             return Scan {
                 diagnostics: Vec::new(),
                 syntax_ok: false,
+                error: Some(e.to_string()),
             };
         }
     };
-    let syntax_ok = parsed.error().is_none();
-    if let Some(error) = parsed.error()
-        && report_errors
-    {
-        eprintln!("Error parsing SQL input: {}", error);
-    }
+    let error = parsed.error().map(|e| e.to_string());
+    let syntax_ok = error.is_none();
 
     let mut diagnostics = Vec::new();
     for statement in parsed.statements() {
@@ -580,6 +607,7 @@ fn scan(module: &mut Module, sql: &str, ignore: &HashSet<String>, report_errors:
     Scan {
         diagnostics,
         syntax_ok,
+        error,
     }
 }
 
@@ -626,6 +654,18 @@ fn resolve_ignore_in(
     reason = "test code"
 )]
 mod tests {
+    #[test]
+    fn skip_reasons_explain_which_side_failed_to_parse() {
+        assert_eq!(
+            SkipReason::InvalidInput.explanation(),
+            "the file has a syntax error"
+        );
+        assert_eq!(
+            SkipReason::InvalidOutput.explanation(),
+            "the result would not parse cleanly"
+        );
+    }
+
     use super::*;
     use std::fs::{self, File};
     use tempfile::tempdir;
@@ -636,7 +676,7 @@ mod tests {
         sql: &str,
         ignore: &HashSet<String>,
     ) -> Vec<Diagnostic> {
-        scan(module, sql, ignore, true).diagnostics
+        scan(module, sql, ignore).diagnostics
     }
 
     /// Build a googlesql module and run the full rule set over `sql`, mirroring
