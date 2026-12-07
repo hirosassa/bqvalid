@@ -105,6 +105,7 @@ fn per_file_messages_come_out_in_path_order_when_run_in_parallel() {
         let lines: Vec<&str> = stderr.lines().collect();
         for (i, line) in lines.iter().enumerate() {
             if line.contains("skipping autofix") {
+                assert!(i > 0, "{stderr}");
                 let path = line.split(':').next().unwrap();
                 assert!(
                     lines[i - 1].starts_with(&format!("{path}: Error parsing SQL input: ")),

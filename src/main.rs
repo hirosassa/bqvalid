@@ -164,15 +164,12 @@ fn main() -> ExitCode {
     let mut err = io::stderr().lock();
     // Emitted here, in path order, rather than from the worker threads, so the
     // stderr order does not depend on scheduling.
-    for p in &processed {
-        for note in &p.notes {
-            if let Err(e) = writeln!(err, "{}", note) {
-                eprintln!("Error writing output: {}", e);
-                return ExitCode::FAILURE;
-            }
-        }
-    }
-    let mut write_failed = false;
+    // A failing stderr must not stop the stdout write below, which may carry the
+    // only copy of the fixed SQL.
+    let mut write_failed = processed
+        .iter()
+        .flat_map(|p| &p.notes)
+        .any(|note| writeln!(err, "{}", note).is_err());
     if let Some(mode) = fix_mode {
         match apply_outcomes(
             &mut processed,
