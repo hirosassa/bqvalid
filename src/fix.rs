@@ -45,11 +45,14 @@ impl Edit {
         Self::delete(start..byte_range.end)
     }
 
-    fn overlaps(&self, other: &Self) -> bool {
+    /// True when the two edits share bytes. A zero-width insertion shares none,
+    /// so it never conflicts with an edit that merely starts or ends at its
+    /// offset (it goes before the edit starting there); it conflicts only when
+    /// strictly inside a non-empty range. Insertions at the same offset do not
+    /// conflict either and keep their input order; see [`apply_fixes_counted`].
+    const fn overlaps(&self, other: &Self) -> bool {
         let (a, b) = (&self.byte_range, &other.byte_range);
-        // Empty ranges (pure insertions) at the same offset would otherwise be
-        // treated as non-overlapping and applied in an arbitrary order.
-        (a.start < b.end && b.start < a.end) || (a.is_empty() && b.is_empty() && a.start == b.start)
+        a.start < b.end && b.start < a.end
     }
 
     /// True when the range lies inside `sql` on UTF-8 character boundaries.
@@ -101,6 +104,11 @@ impl Fix {
 /// accepted, or whose ranges fall outside `sql` or inside a multi-byte
 /// character, is skipped. The accepted edits are applied back to front so
 /// earlier offsets stay valid.
+///
+/// At one offset an insertion lands before the edit that starts there, so
+/// adjacent fixes both apply whatever order the caller listed them in.
+/// Insertions at the same offset appear in the order of their fixes (fixes are
+/// ordered by start offset, ties by input order) and then of their edits.
 pub fn apply_fixes(sql: &str, fixes: &[Fix]) -> String {
     apply_fixes_counted(sql, fixes).0
 }
@@ -124,11 +132,15 @@ pub fn apply_fixes_counted<'a>(
         }
     }
 
+    // Ascending source order is (start, insertions before non-empty edits); the
+    // stable sort keeps fix/edit order between insertions at the same offset.
+    // Applying it in reverse (so earlier offsets stay valid) means the edit at
+    // an offset is applied first and the insertion then lands ahead of its text.
     let mut edits: Vec<&Edit> = accepted.iter().flat_map(|f| &f.edits).collect();
-    edits.sort_by_key(|e| std::cmp::Reverse(e.byte_range.start));
+    edits.sort_by_key(|e| (e.byte_range.start, !e.byte_range.is_empty()));
 
     let mut result = sql.to_string();
-    for edit in edits {
+    for edit in edits.into_iter().rev() {
         result.replace_range(edit.byte_range.clone(), &edit.replacement);
     }
     (result, accepted.len())
@@ -201,6 +213,69 @@ mod tests {
         // `blocker` starts at 3, `two_edits` at 0, so two_edits wins and the
         // blocker (overlapping its second edit) is dropped entirely.
         assert_eq!(apply_fixes("abcdefg", &[blocker, two_edits]), "bcdfg");
+    }
+
+    #[test]
+    fn insertion_goes_before_an_edit_starting_at_the_same_offset() {
+        let sql = "abcdefghij";
+        let (insert, edit) = (replace(5..5, "X"), replace(5..8, "Y"));
+        let expected = ("abcdeXYij".to_string(), 2);
+        assert_eq!(
+            apply_fixes_counted(sql, [&insert, &edit]),
+            expected,
+            "insertion listed first"
+        );
+        assert_eq!(
+            apply_fixes_counted(sql, [&edit, &insert]),
+            expected,
+            "insertion listed last"
+        );
+    }
+
+    #[test]
+    fn insertion_stays_after_an_edit_ending_at_the_same_offset() {
+        let sql = "abcdefghij";
+        let (insert, delete) = (replace(8..8, "X"), replace(3..8, ""));
+        let expected = ("abcXij".to_string(), 2);
+        assert_eq!(apply_fixes_counted(sql, [&insert, &delete]), expected);
+        assert_eq!(apply_fixes_counted(sql, [&delete, &insert]), expected);
+    }
+
+    #[test]
+    fn insertions_at_the_same_offset_keep_input_order() {
+        let sql = "abcdefghij";
+        let (first, second) = (replace(5..5, "A"), replace(5..5, "B"));
+        assert_eq!(
+            apply_fixes_counted(sql, [&first, &second]),
+            ("abcdeABfghij".to_string(), 2)
+        );
+        assert_eq!(
+            apply_fixes_counted(sql, [&second, &first]),
+            ("abcdeBAfghij".to_string(), 2)
+        );
+    }
+
+    #[test]
+    fn multi_edit_fix_with_boundary_insertion_composes_with_neighbours() {
+        let sql = "abcdefghijk";
+        let with_insert = Fix::new(vec![Edit::delete(0..2), replace(8..8, "Z").edits.remove(0)]);
+        let (middle, tail) = (replace(3..8, ""), replace(8..10, ""));
+        let expected = ("cZk".to_string(), 3);
+        assert_eq!(
+            apply_fixes_counted(sql, [&with_insert, &middle, &tail]),
+            expected
+        );
+        assert_eq!(
+            apply_fixes_counted(sql, [&tail, &middle, &with_insert]),
+            expected
+        );
+    }
+
+    #[test]
+    fn insertion_inside_an_edit_is_still_a_conflict() {
+        let sql = "abcdefghij";
+        let fixes = [replace(3..8, ""), replace(5..5, "X")];
+        assert_eq!(apply_fixes_counted(sql, &fixes), ("abcij".to_string(), 1));
     }
 
     #[test]
