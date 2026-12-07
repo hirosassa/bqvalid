@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::autofix::CteSelectFacts;
 use super::graph::DependencyGraph;
 use super::models::ColumnInfo;
 
@@ -13,6 +14,8 @@ pub struct AnalysisContext<'a> {
     /// CTE column definitions (CTE name -> columns)
     /// Kept for quick lookups by visitors
     pub cte_columns: HashMap<String, Vec<ColumnInfo>>,
+    /// Select-list facts per CTE (CTE name -> facts), consumed by autofix.
+    pub cte_selects: HashMap<String, CteSelectFacts>,
 }
 
 impl<'a> AnalysisContext<'a> {
@@ -22,6 +25,7 @@ impl<'a> AnalysisContext<'a> {
             sql,
             graph: DependencyGraph::new(),
             cte_columns: HashMap::new(),
+            cte_selects: HashMap::new(),
         }
     }
 
@@ -34,6 +38,17 @@ impl<'a> AnalysisContext<'a> {
     pub fn add_cte(&mut self, cte_name: String, columns: Vec<ColumnInfo>) {
         self.graph.add_cte(&cte_name, &columns);
         self.cte_columns.insert(cte_name, columns);
+    }
+
+    /// Record the select-list facts of a CTE. A second CTE with the same name
+    /// makes usage ambiguous (columns are tracked by CTE name), so both stay
+    /// untouched.
+    pub fn add_cte_select(&mut self, cte_name: String, facts: CteSelectFacts) {
+        if let Some(existing) = self.cte_selects.get_mut(&cte_name) {
+            existing.blocked = true;
+        } else {
+            self.cte_selects.insert(cte_name, facts);
+        }
     }
 
     /// Mark a column as used

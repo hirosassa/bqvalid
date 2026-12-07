@@ -1,4 +1,5 @@
 // Visitor-based implementation modules
+mod autofix;
 mod context;
 mod graph;
 mod models;

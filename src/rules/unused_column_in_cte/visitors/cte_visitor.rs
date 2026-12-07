@@ -1,7 +1,11 @@
 use crate::ast::{NodeRef, Point};
 use crate::rules::helpers::{find_child_of_kind, get_node_text};
 use crate::rules::unused_column_in_cte::{
-    context::AnalysisContext, models::ColumnInfo, utils, visitor::NodeVisitor,
+    autofix::CteSelectFacts,
+    context::AnalysisContext,
+    models::{ColumnInfo, SelectItem},
+    utils::{self, normalize_name},
+    visitor::NodeVisitor,
 };
 
 /// Visitor for collecting CTE definitions
@@ -34,8 +38,11 @@ impl NodeVisitor for CteVisitor {
             if let Some(sel) = select_node {
                 // Find the select_list within this SELECT
                 if let Some(select_list) = find_child_of_kind(&sel, "ASTSelectList") {
-                    let columns = extract_columns(&select_list, sql, &context.cte_columns);
-                    context.add_cte(cte_name, columns);
+                    let columns =
+                        extract_columns(&select_list, sql, &cte_name, &context.cte_columns);
+                    let facts = select_facts(&node, &query, &sel, &select_list, sql);
+                    context.add_cte(cte_name.clone(), columns);
+                    context.add_cte_select(cte_name, facts);
                 }
             }
         }
@@ -49,6 +56,7 @@ impl NodeVisitor for CteVisitor {
 fn extract_columns(
     node: &NodeRef<'_>,
     sql: &str,
+    cte_name: &str,
     cte_columns: &std::collections::HashMap<String, Vec<ColumnInfo>>,
 ) -> Vec<ColumnInfo> {
     let mut columns = Vec::new();
@@ -61,6 +69,7 @@ fn extract_columns(
     let (tables, alias_map) = utils::extract_table(from, sql);
     let resolver = utils::TableResolver::new(&tables, &alias_map, cte_columns);
 
+    let mut index = 0usize;
     for child in node.children() {
         // The star check comes first: on googlesql a `*` is itself an
         // `ASTSelectColumn`, which would otherwise match the column branch.
@@ -68,12 +77,133 @@ fn extract_columns(
             let position = child.start_position();
             columns.extend(expand_asterisk(position, &tables, cte_columns));
         } else if child.kind() == "ASTSelectColumn" {
-            let column_info = extract_column_info_from_select_expression(&child, sql, &resolver);
+            let item = SelectItem {
+                cte: cte_name.to_string(),
+                index,
+            };
+            let column_info = extract_column_info_from_select_expression(&child, sql, &resolver)
+                .with_select_item(item);
             columns.push(column_info);
+        }
+        if child.kind() == "ASTSelectColumn" {
+            index = index.saturating_add(1);
         }
     }
 
     columns
+}
+
+/// Clause kinds whose column mentions pin a select item in place: dropping the
+/// item would either break the clause or change what it computes.
+const PINNING_CLAUSES: [&str; 7] = [
+    "ASTGroupBy",
+    "ASTHaving",
+    "ASTQualify",
+    "ASTOrderBy",
+    "ASTWindowClause",
+    "ASTWindowSpecification",
+    "ASTPartitionBy",
+];
+
+/// Collect what the autofix must know about this CTE's select list.
+fn select_facts(
+    cte: &NodeRef<'_>,
+    query: &NodeRef<'_>,
+    select: &NodeRef<'_>,
+    select_list: &NodeRef<'_>,
+    sql: &str,
+) -> CteSelectFacts {
+    let items = select_list
+        .children()
+        .iter()
+        .filter(|c| c.kind() == "ASTSelectColumn")
+        .map(NodeRef::byte_range)
+        .collect();
+
+    // Anything between `SELECT` and the list (DISTINCT, ALL, AS STRUCT/VALUE, or
+    // even a comment) can make the item set part of the result's meaning.
+    let head = sql
+        .get(select.start_byte()..select_list.start_byte())
+        .unwrap_or_default();
+    let plain_select = head.trim().eq_ignore_ascii_case("select");
+
+    // Deleting the span between items would also delete any comment inside it.
+    let has_comment = sql
+        .get(select_list.byte_range())
+        .is_some_and(|list| ["--", "/*", "#"].iter().any(|m| list.contains(m)));
+    // Without GROUP BY an aggregate select list collapses the input to one row;
+    // dropping the aggregate items would turn it into one row per input row.
+    let collapses_rows = find_child_of_kind(select, "ASTGroupBy").is_none()
+        && select_list
+            .pre_order()
+            .iter()
+            .any(|n| n.kind() == "ASTFunctionCall" && is_aggregate_call(n, sql));
+
+    let mut blocked = !plain_select || has_comment || collapses_rows || is_recursive_with(cte, sql);
+    let mut protected_names = std::collections::HashSet::new();
+    for node in query.pre_order() {
+        match node.kind() {
+            // GROUP BY ALL groups by the non-aggregate items themselves.
+            "ASTGroupByAll" => blocked = true,
+            kind if PINNING_CLAUSES.contains(&kind) => {
+                for inner in node.pre_order() {
+                    match inner.kind() {
+                        // Ordinals address select items by position.
+                        "ASTIntLiteral" if matches!(kind, "ASTGroupBy" | "ASTOrderBy") => {
+                            blocked = true;
+                        }
+                        "ASTIdentifier" => {
+                            protected_names.insert(normalize_name(get_node_text(&inner, sql)));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    CteSelectFacts {
+        items,
+        protected_names,
+        blocked,
+    }
+}
+
+/// True when a function call names an aggregate. Deliberately broad: a false
+/// positive only withholds a fix.
+fn is_aggregate_call(call: &NodeRef<'_>, sql: &str) -> bool {
+    let Some(name) = call.named_child(0) else {
+        return false;
+    };
+    let name = get_node_text(&name, sql).to_lowercase();
+    let name = name.rsplit('.').next().unwrap_or_default();
+    matches!(
+        name,
+        "count" | "countif" | "sum" | "avg" | "min" | "max" | "any_value" | "corr"
+    ) || name.contains("_agg")
+        || name.starts_with("approx_")
+        || name.starts_with("bit_")
+        || name.starts_with("stddev")
+        || name.starts_with("var_")
+        || name.starts_with("variance")
+        || name.starts_with("covar_")
+        || name.starts_with("logical_")
+        || name.starts_with("percentile_")
+}
+
+/// True when the CTE belongs to a `WITH RECURSIVE` clause.
+fn is_recursive_with(cte: &NodeRef<'_>, sql: &str) -> bool {
+    let mut current = cte.parent();
+    while let Some(parent) = current {
+        if parent.kind() == "ASTWithClause" {
+            return sql
+                .get(..parent.start_byte())
+                .is_some_and(|head| head.trim_end().to_lowercase().ends_with("recursive"));
+        }
+        current = parent.parent();
+    }
+    false
 }
 
 /// Extract column information from a select_expression node
@@ -160,6 +290,9 @@ fn expand_asterisk(
                 cloned_col.table_name = Some(cte_name.clone());
                 cloned_col.row = position.row.saturating_add(1);
                 cloned_col.col = position.column.saturating_add(1);
+                // The copy has no select item of its own; keeping the source's
+                // would make a fix edit the wrong CTE.
+                cloned_col.select_item = None;
                 expanded_columns.push(cloned_col);
             }
         }
