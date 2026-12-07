@@ -1,5 +1,6 @@
 // Visitor-based implementation modules
 mod autofix;
+mod consumers;
 mod context;
 mod graph;
 mod models;
@@ -9,9 +10,15 @@ mod visitors;
 
 use crate::ast::Ast;
 use crate::diagnostic::{Diagnostic, Severity};
+use crate::fix::{Edit, Fix};
 use crate::rules::rule::Rule;
 
+use autofix::{Candidate, removable_items, removal_edits};
+use consumers::ConsumerScan;
 use context::AnalysisContext;
+use models::ColumnInfo;
+use std::collections::{BTreeMap, HashMap};
+use utils::normalize_name;
 use visitor::NodeVisitor;
 use visitors::{
     CteVisitor, PivotVisitor, QualifyVisitor, SelectStarVisitor, SelectVisitor, WhereVisitor,
@@ -67,19 +74,75 @@ pub fn check(ast: &Ast, sql: &str) -> Vec<Diagnostic> {
         pivot_visitor.visit(node, &mut context);
     }
 
-    context
-        .collect_unused()
+    let unused = context.collect_unused();
+    let mut edits = if unused.iter().any(|c| c.select_item.is_some()) {
+        removal_edits_by_item(&context, &unused, &consumers::scan(ast, sql))
+    } else {
+        HashMap::new()
+    };
+
+    unused
         .into_iter()
         .map(|col| {
-            Diagnostic::new(
+            let edit = col
+                .select_item
+                .as_ref()
+                .and_then(|item| edits.remove(&(item.cte.clone(), item.index)));
+            let diagnostic = Diagnostic::new(
                 RULE_ID,
                 Severity::Warning,
                 col.row,
                 col.col,
                 format!("Unused column: {}", col.column_name),
-            )
+            );
+            match edit {
+                Some(edit) => diagnostic.with_fix(Fix::new(vec![edit])),
+                None => diagnostic,
+            }
         })
         .collect()
+}
+
+/// For every unused column that can be dropped without changing results, the
+/// edit that drops it, keyed by (CTE name, select-list position).
+///
+/// Edits of one CTE are planned together so removing neighbouring items never
+/// doubles or strands a comma.
+fn removal_edits_by_item(
+    context: &AnalysisContext,
+    unused: &[ColumnInfo],
+    consumers: &ConsumerScan,
+) -> HashMap<(String, usize), Edit> {
+    let mut candidates: BTreeMap<&str, Vec<Candidate>> = BTreeMap::new();
+    for col in unused {
+        if let Some(item) = &col.select_item {
+            let names = std::iter::once(col.column_name.clone())
+                .chain(col.original_column_name.clone())
+                .collect();
+            candidates.entry(&item.cte).or_default().push(Candidate {
+                index: item.index,
+                names,
+            });
+        }
+    }
+
+    let mut edits = HashMap::new();
+    for (cte, cte_candidates) in candidates {
+        let Some(base) = context.cte_selects.get(cte) else {
+            continue;
+        };
+        let mut facts = base.clone();
+        facts.blocked |= consumers.blocked_ctes.contains(&normalize_name(cte));
+        facts
+            .protected_names
+            .extend(consumers.subquery_names.iter().cloned());
+
+        let removable = removable_items(&facts, &cte_candidates);
+        for (index, edit) in removal_edits(&facts, &removable) {
+            edits.insert((cte.to_string(), index), edit);
+        }
+    }
+    edits
 }
 
 #[cfg(test)]
@@ -856,5 +919,166 @@ from
         expected.sort();
 
         assert_eq!(found, expected, "unused columns mismatch for: {sql}");
+    }
+
+    fn fixed(sql: &str) -> String {
+        let diagnostics = run_rule(&UnusedColumnInCte, sql);
+        let fixes: Vec<_> = diagnostics
+            .iter()
+            .filter_map(|d| d.fix().cloned())
+            .collect();
+        crate::fix::apply_fixes(sql, &fixes)
+    }
+
+    fn unused_count(sql: &str) -> usize {
+        run_rule(&UnusedColumnInCte, sql).len()
+    }
+
+    #[rstest]
+    // first, middle and last item of a multi-line list
+    #[case(
+        "with c as (\n  select\n    un1,\n    a,\n    un2,\n    b,\n    un3\n  from t\n)\nselect a, b from c\n",
+        "with c as (\n  select\n    a,\n    b\n  from t\n)\nselect a, b from c\n"
+    )]
+    // adjacent unused items
+    #[case(
+        "with c as (select a, un1, un2, b from t) select a, b from c",
+        "with c as (select a, b from t) select a, b from c"
+    )]
+    #[case(
+        "with c as (select a, b, un1, un2 from t) select a, b from c",
+        "with c as (select a, b from t) select a, b from c"
+    )]
+    #[case(
+        "with c as (select un1, un2, a from t) select a from c",
+        "with c as (select a from t) select a from c"
+    )]
+    // aliased and qualified items are removed whole
+    #[case(
+        "with c as (select t.a, t.b as un, t.d from t) select a, d from c",
+        "with c as (select t.a, t.d from t) select a, d from c"
+    )]
+    // a column read by WHERE is not a reason to keep an unused output column
+    #[case(
+        "with c as (select a, un from t where un > 1) select a from c",
+        "with c as (select a from t where un > 1) select a from c"
+    )]
+    // each CTE is fixed independently
+    #[case(
+        "with c1 as (select a, un1 from t), c2 as (select a, un2 from c1) select a from c2",
+        "with c1 as (select a from t), c2 as (select a from c1) select a from c2"
+    )]
+    fn removes_unused_items(#[case] sql: &str, #[case] expected: &str) {
+        assert_eq!(fixed(sql), expected);
+        // fixing again changes nothing
+        assert_eq!(fixed(expected), expected);
+        assert_eq!(unused_count(expected), 0);
+    }
+
+    #[rstest]
+    #[case::distinct("with c as (select distinct a, un from t) select a from c")]
+    #[case::distinct_all_keyword("with c as (select all a, un from t) select a from c")]
+    #[case::group_by_ordinal(
+        "with c as (select a, count(*) as un from t group by 1) select a from c"
+    )]
+    #[case::group_by_all(
+        "with c as (select a, un, count(*) as n from t group by all) select n from c"
+    )]
+    #[case::order_by_ordinal("with c as (select a, un from t order by 1 limit 3) select a from c")]
+    #[case::group_by_column(
+        "with c as (select a, un, count(*) as n from t group by a, un) select a, n from c"
+    )]
+    #[case::grouped_unused_column(
+        "with c as (select a, g, count(*) as n from t group by a, g) select a, n from c"
+    )]
+    #[case::order_by_column("with c as (select a, un from t order by un limit 3) select a from c")]
+    #[case::order_by_alias(
+        "with c as (select a, b as un from t order by un limit 3) select a from c"
+    )]
+    #[case::order_by_source_of_alias(
+        "with c as (select a, b as un from t order by b limit 3) select a from c"
+    )]
+    #[case::having_alias(
+        "with c as (select a, count(*) as un from t group by a having un > 1) select a from c"
+    )]
+    #[case::window_partition(
+        "with c as (select a, un, sum(a) over (partition by un) as s from t) select a, s from c"
+    )]
+    #[case::window_order(
+        "with c as (select a, un, row_number() over (order by un) as rn from t) select a, rn from c"
+    )]
+    #[case::named_window(
+        "with c as (select a, un, sum(a) over w as s from t window w as (partition by un)) select a, s from c"
+    )]
+    #[case::every_item_unused("with c as (select un1, un2 from t) select 1 from c")]
+    #[case::unreferenced_cte("with c as (select un1, un2 from t) select 1")]
+    #[case::aggregate_without_group_by(
+        "with c as (select count(*) as un, 1 as one from t) select one from c"
+    )]
+    #[case::aggregate_max_without_group_by(
+        "with c as (select max(a) as un, 1 as one from t) select one from c"
+    )]
+    #[case::block_comment_between_items(
+        "with c as (select un, /* the user id */ id from t) select id from c"
+    )]
+    #[case::line_comment_between_items(
+        "with c as (select un, -- the user id\n id from t) select id from c"
+    )]
+    #[case::whole_row_json("with c as (select x, un from t) select x, to_json_string(c) from c")]
+    #[case::whole_row_group_by("with c as (select x, un from t) select x from c group by x, c")]
+    #[case::whole_row_where("with c as (select x, un from t) select x from c where c is not null")]
+    #[case::whole_row_via_alias(
+        "with c as (select x, un from t) select x, to_json_string(q) from c as q"
+    )]
+    #[case::select_as_struct("with c as (select as struct a, un from t) select 1 from c")]
+    #[case::recursive("with recursive c as (select a, un from t) select a from c")]
+    #[case::duplicate_cte_name(
+        "with c as (select a, un from t) select a from (with c as (select a, un2 from u) select a from c)"
+    )]
+    fn diagnoses_but_never_rewrites(#[case] sql: &str) {
+        assert!(unused_count(sql) > 0, "rule should still flag: {sql}");
+        assert_eq!(fixed(sql), sql);
+    }
+
+    #[rstest]
+    // a consumer CTE that selects `*` makes the source columns' fate ambiguous
+    #[case::star_consumer(
+        "with a as (select x, un from t), b as (select * from a) select x from b"
+    )]
+    #[case::star_except_consumer(
+        "with a as (select x, un from t), b as (select * except (x) from a) select 1 from b"
+    )]
+    #[case::derived_table_consumer(
+        "with a as (select x, un from t) select q.x from (select x from a) q"
+    )]
+    #[case::scalar_subquery_consumer(
+        "with a as (select x, un from t) select (select max(x) from a) as m"
+    )]
+    #[case::correlated_subquery(
+        "with a as (select x, un from t), b as (select y from u) select y from b where exists (select 1 from a where a.un = b.y)"
+    )]
+    fn consumer_shape_blocks_the_fix(#[case] sql: &str) {
+        assert!(unused_count(sql) > 0, "rule should still flag: {sql}");
+        assert_eq!(fixed(sql), sql);
+    }
+
+    #[test]
+    fn star_expansion_never_edits_the_source_cte() {
+        // `b` is `select * from a`; its expanded columns are copies of a's items
+        // and must not point at a's text.
+        let sql = "with a as (select x, un from t), b as (select * from a) select x from b";
+        for d in run_rule(&UnusedColumnInCte, sql) {
+            assert!(d.fix().is_none(), "unexpected fix for {d}");
+        }
+    }
+
+    #[test]
+    fn diagnostics_are_unchanged_by_fix_support() {
+        let sql = "with c as (\n  select\n    a,\n    un\n  from t\n)\nselect a from c\n";
+        let d = run_rule(&UnusedColumnInCte, sql);
+        assert_eq!(d.len(), 1);
+        assert_eq!((d[0].row(), d[0].col()), (4, 5));
+        assert_eq!(d[0].message(), "Unused column: un");
+        assert!(d[0].fix().is_some());
     }
 }
