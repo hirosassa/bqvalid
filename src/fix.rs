@@ -27,7 +27,20 @@ impl Edit {
         let start = sql
             .get(..byte_range.start)
             .map_or(byte_range.start, |head| {
-                head.trim_end_matches(char::is_whitespace).len()
+                let trimmed = head.trim_end_matches(char::is_whitespace);
+                let trailing_comment = trimmed
+                    .rsplit('\n')
+                    .next()
+                    .is_some_and(|line| line.contains("--") || line.contains('#'));
+                let gap = head.get(trimmed.len()..).unwrap_or_default();
+                match gap.find('\n') {
+                    // Keep the newline that ends a line comment, or the text after the
+                    // deleted clause would be swallowed by the comment.
+                    Some(newline) if trailing_comment => {
+                        trimmed.len().saturating_add(newline).saturating_add(1)
+                    }
+                    _ => trimmed.len(),
+                }
             });
         Self::delete(start..byte_range.end)
     }
@@ -70,6 +83,16 @@ impl Fix {
             .iter()
             .any(|a| other.edits.iter().any(|b| a.overlaps(b)))
     }
+
+    /// True when no two of this fix's own edits touch the same bytes.
+    fn is_self_consistent(&self) -> bool {
+        self.edits.iter().enumerate().all(|(i, a)| {
+            self.edits
+                .iter()
+                .skip(i.saturating_add(1))
+                .all(|b| !a.overlaps(b))
+        })
+    }
 }
 
 /// Apply `fixes` to `sql` and return the rewritten text.
@@ -79,16 +102,24 @@ impl Fix {
 /// character, is skipped. The accepted edits are applied back to front so
 /// earlier offsets stay valid.
 pub fn apply_fixes(sql: &str, fixes: &[Fix]) -> String {
-    let mut ordered: Vec<&Fix> = fixes.iter().collect();
+    apply_fixes_counted(sql, fixes).0
+}
+
+/// Like [`apply_fixes`], also returning how many fixes were actually applied
+/// (skipped overlapping or invalid fixes are not counted).
+pub fn apply_fixes_counted<'a>(
+    sql: &str,
+    fixes: impl IntoIterator<Item = &'a Fix>,
+) -> (String, usize) {
+    let mut ordered: Vec<&Fix> = fixes.into_iter().collect();
     ordered.sort_by_key(|fix| fix.start());
 
     let mut accepted: Vec<&Fix> = Vec::new();
     for fix in ordered {
-        let in_bounds = fix
-            .edits
-            .iter()
-            .all(|e| e.is_valid_for(sql) && e.byte_range.end <= sql.len());
-        if in_bounds && !accepted.iter().any(|a| a.overlaps(fix)) {
+        let valid = !fix.edits.is_empty()
+            && fix.edits.iter().all(|e| e.is_valid_for(sql))
+            && fix.is_self_consistent();
+        if valid && !accepted.iter().any(|a| a.overlaps(fix)) {
             accepted.push(fix);
         }
     }
@@ -100,7 +131,16 @@ pub fn apply_fixes(sql: &str, fixes: &[Fix]) -> String {
     for edit in edits {
         result.replace_range(edit.byte_range.clone(), &edit.replacement);
     }
-    result
+    (result, accepted.len())
+}
+
+/// Unified diff of `old` -> `new` for `path`; empty when equal. Headers use the
+/// `a/<path>` / `b/<path>` form so the output feeds `git apply` and `patch -p1`.
+pub fn unified_diff(path: &str, old: &str, new: &str) -> String {
+    similar::TextDiff::from_lines(old, new)
+        .unified_diff()
+        .header(&format!("a/{path}"), &format!("b/{path}"))
+        .to_string()
 }
 
 /// True when `sql` parses as a complete script without a syntax error. Used to
@@ -192,6 +232,46 @@ mod tests {
         let start = sql.find("order").unwrap();
         let edit = Edit::delete_with_leading_whitespace(sql, start..start + "order by x".len());
         assert_eq!(apply_fixes(sql, &[Fix::new(vec![edit])]), "from t\n)");
+    }
+
+    #[test]
+    fn counted_reports_only_applied_fixes() {
+        let fixes = [replace(0..3, ""), replace(2..4, ""), replace(5..6, "")];
+        assert_eq!(
+            apply_fixes_counted("abcdefg", &fixes),
+            ("deg".to_string(), 2)
+        );
+    }
+
+    #[test]
+    fn unified_diff_shows_changes_and_is_empty_when_equal() {
+        let diff = unified_diff("a.sql", "x\ny\n", "x\nz\n");
+        assert!(diff.contains("--- a/a.sql") && diff.contains("+++ b/a.sql"));
+        assert!(diff.contains("-y") && diff.contains("+z"));
+        assert!(unified_diff("a.sql", "x\n", "x\n").is_empty());
+    }
+
+    #[test]
+    fn fix_with_self_overlapping_edits_is_ignored() {
+        let fix = Fix::new(vec![Edit::delete(0..5), Edit::delete(2..4)]);
+        assert_eq!(apply_fixes("abcdefg", &[fix]), "abcdefg");
+    }
+
+    #[test]
+    fn delete_keeps_the_newline_ending_a_line_comment() {
+        let sql = "(SELECT a FROM t -- note\n ORDER BY a) UNION ALL SELECT b";
+        let start = sql.find("ORDER").unwrap();
+        let edit = Edit::delete_with_leading_whitespace(sql, start..start + "ORDER BY a".len());
+        assert_eq!(
+            apply_fixes(sql, &[Fix::new(vec![edit])]),
+            "(SELECT a FROM t -- note\n) UNION ALL SELECT b"
+        );
+    }
+
+    #[test]
+    fn fix_without_edits_is_not_counted_as_applied() {
+        let empty = Fix::new(Vec::new());
+        assert_eq!(apply_fixes_counted("abc", [&empty]), ("abc".to_string(), 0));
     }
 
     #[test]
