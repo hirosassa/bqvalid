@@ -285,3 +285,160 @@ fn without_fix_diagnostics_stay_on_stdout_and_files_are_not_touched() {
     assert_eq!(fs::read_to_string(&file).unwrap(), DIRTY);
     assert!(!out.status.success());
 }
+
+const UNUSED_DIRTY: &str = "\
+WITH s AS (
+  SELECT
+    id,
+    un1,
+    name,
+    un2,
+    un3
+  FROM t
+)
+SELECT id, name FROM s
+";
+const UNUSED_FIXED: &str = "\
+WITH s AS (
+  SELECT
+    id,
+    name
+  FROM t
+)
+SELECT id, name FROM s
+";
+
+#[test]
+fn fix_removes_unused_cte_columns_and_is_idempotent() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("q.sql");
+    fs::write(&file, UNUSED_DIRTY).unwrap();
+
+    let out = bqvalid(dir.path(), &["--fix", "q.sql"]);
+
+    assert_eq!(fs::read_to_string(&file).unwrap(), UNUSED_FIXED);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("q.sql: fixed 3 issue(s)"), "{stderr}");
+    assert!(out.status.success(), "{stderr}");
+
+    // The result parses and is clean: a second run changes nothing.
+    let again = bqvalid(dir.path(), &["--fix", "q.sql"]);
+    assert_eq!(fs::read_to_string(&file).unwrap(), UNUSED_FIXED);
+    let stderr = String::from_utf8(again.stderr).unwrap();
+    assert!(!stderr.contains("fixed"), "{stderr}");
+    assert!(!stderr.contains("Error parsing"), "{stderr}");
+    assert!(again.status.success(), "{stderr}");
+}
+
+#[test]
+fn diff_previews_the_column_removal_as_an_applicable_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("q.sql");
+    fs::write(&file, UNUSED_DIRTY).unwrap();
+
+    let out = bqvalid(dir.path(), &["--diff", "q.sql"]);
+
+    let stdout = String::from_utf8(out.stdout.clone()).unwrap();
+    assert!(stdout.starts_with("--- a/q.sql\n+++ b/q.sql\n"), "{stdout}");
+    for removed in ["-    un1,\n", "-    un2,\n", "-    un3\n"] {
+        assert!(stdout.contains(removed), "missing {removed:?}: {stdout}");
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), UNUSED_DIRTY);
+
+    let applied = git_apply(dir.path(), "--unsafe-paths", &out.stdout);
+    assert!(
+        applied.status.success(),
+        "{}",
+        String::from_utf8_lossy(&applied.stderr)
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), UNUSED_FIXED);
+}
+
+#[test]
+fn stdin_fix_removes_unused_columns() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let out = bqvalid_stdin(dir.path(), &["--fix"], UNUSED_DIRTY);
+
+    assert_eq!(String::from_utf8_lossy(&out.stdout), UNUSED_FIXED);
+    assert!(out.status.success());
+}
+
+#[test]
+fn unsafe_removals_are_diagnosed_but_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("q.sql");
+    // DISTINCT: dropping `un` would merge rows that differ only in it.
+    let distinct = "WITH s AS (SELECT DISTINCT id, un FROM t) SELECT id FROM s\n";
+    fs::write(&file, distinct).unwrap();
+
+    let out = bqvalid(dir.path(), &["--fix", "q.sql"]);
+
+    assert_eq!(fs::read_to_string(&file).unwrap(), distinct);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("Unused column: un"), "{stderr}");
+    assert!(!out.status.success());
+}
+
+#[test]
+fn column_removal_and_order_by_removal_apply_in_one_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("q.sql");
+    fs::write(
+        &file,
+        "WITH s AS (SELECT id, un FROM t ORDER BY id) SELECT id FROM s\n",
+    )
+    .unwrap();
+
+    let out = bqvalid(dir.path(), &["--fix", "q.sql"]);
+
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "WITH s AS (SELECT id FROM t) SELECT id FROM s\n"
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("fixed 2 issue(s)"), "{stderr}");
+}
+
+#[test]
+fn adjacent_column_and_order_by_edits_do_not_collide() {
+    // With no FROM the last select item sits right against the ORDER BY, so the
+    // two deletions touch without overlapping.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("q.sql");
+    fs::write(
+        &file,
+        "WITH s AS (SELECT 1 AS id, 2 AS un ORDER BY id) SELECT id FROM s\n",
+    )
+    .unwrap();
+
+    let out = bqvalid(dir.path(), &["--fix", "q.sql"]);
+
+    let fixed = fs::read_to_string(&file).unwrap();
+    assert_eq!(fixed, "WITH s AS (SELECT 1 AS id) SELECT id FROM s\n");
+    assert!(out.status.success());
+}
+
+#[test]
+fn ordinal_order_by_defers_column_removal_to_the_next_pass() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("q.sql");
+    fs::write(
+        &file,
+        "WITH s AS (SELECT id, un FROM t ORDER BY 1) SELECT id FROM s\n",
+    )
+    .unwrap();
+
+    // While `ORDER BY 1` is there the item positions matter, so only the
+    // ORDER BY goes; once it is gone `un` is free to follow.
+    bqvalid(dir.path(), &["--fix", "q.sql"]);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "WITH s AS (SELECT id, un FROM t) SELECT id FROM s\n"
+    );
+    bqvalid(dir.path(), &["--fix", "q.sql"]);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "WITH s AS (SELECT id FROM t) SELECT id FROM s\n"
+    );
+}

@@ -96,6 +96,16 @@ Rules with an autofix:
 | Rule | Fix |
 | --- | --- |
 | `unnecessary_order_by` | Removes the `ORDER BY` clause |
+| `unused_column_in_cte` | Removes the unused column from the CTE's `SELECT` list |
+
+`unused_column_in_cte` is still reported, but not fixed, whenever dropping the
+column could change results or break the query: `SELECT DISTINCT`/`ALL`/`AS
+STRUCT`, `GROUP BY` with ordinals or `ALL`, a column named in `GROUP BY`,
+`HAVING`, `ORDER BY`, `PARTITION BY` or `WINDOW`, the last remaining column,
+`WITH RECURSIVE`, an aggregate `SELECT` without `GROUP BY`, a comment inside the
+select list, and a CTE that is read through `SELECT *`, `PIVOT`/`UNPIVOT`, from
+inside a subquery, or as a whole row (for example `TO_JSON_STRING(cte)`). Run `--fix` again after other fixes (for example
+removing an `ORDER BY 1`) to pick up what they unblocked.
 
 ### Ignoring rules
 
