@@ -2,11 +2,6 @@
 //! items may be dropped without changing results, and the disjoint edits that
 //! drop them. Nothing here touches the AST.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired into the rule by the next PR in the stack")
-)]
-
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 
