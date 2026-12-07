@@ -1,7 +1,9 @@
 use crate::ast::NodeRef;
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::rules::helpers::{find_child_of_kind, has_child_of_kind, one_based_start};
+use crate::rules::helpers::{
+    find_child_of_kind, get_node_text, has_child_of_kind, one_based_start,
+};
 use crate::rules::rule::Rule;
 
 const RULE_ID: &str = "unnecessary_order_by";
@@ -31,9 +33,14 @@ impl Rule for UnnecessaryOrderBy {
 /// subquery) whose direct children are the `ASTOrderBy` / `ASTLimitOffset`; the
 /// top-level query is not a scope, so its trailing ORDER BY (which does have an
 /// effect) is left alone.
-fn scope_query_body<'a>(scope: &NodeRef<'a>) -> Option<(NodeRef<'a>, &'static str, &'static str)> {
+fn scope_query_body<'a>(
+    scope: &NodeRef<'a>,
+    sql: &str,
+) -> Option<(NodeRef<'a>, &'static str, &'static str)> {
     match scope.kind() {
-        "ASTQuery" if is_nested_query(scope) => Some((*scope, "ASTOrderBy", "ASTLimitOffset")),
+        "ASTQuery" if is_nested_query(scope) && order_by_is_ignored(scope, sql) => {
+            Some((*scope, "ASTOrderBy", "ASTLimitOffset"))
+        }
         _ => None,
     }
 }
@@ -49,8 +56,31 @@ fn is_nested_query(query: &NodeRef<'_>) -> bool {
     })
 }
 
-fn check_unnecessary_order_by_in_scope(scope_node: &NodeRef<'_>, _sql: &str) -> Option<Diagnostic> {
-    let (query_body, order_by_kind, limit_kind) = scope_query_body(scope_node)?;
+/// True when an `ORDER BY` in this query is meaningless, as opposed to the body
+/// of an `ARRAY(SELECT ...)` expression, where the sort fixes the array's order.
+///
+/// googlesql's `AstNode` does not expose the `ASTExpressionSubquery` modifier,
+/// so it is read from the node's first token instead. Node ranges start at the
+/// first token, so comments and whitespace between `ARRAY` and `(` cannot hide
+/// it. Only a plain scalar subquery (`(SELECT ...)`) and `EXISTS` are known to
+/// ignore ordering; any other modifier is treated as order-sensitive.
+fn order_by_is_ignored(query: &NodeRef<'_>, sql: &str) -> bool {
+    let Some(parent) = query
+        .parent()
+        .filter(|parent| parent.kind() == "ASTExpressionSubquery")
+    else {
+        return true;
+    };
+    let text = get_node_text(&parent, sql).trim_start();
+    text.starts_with('(')
+        || text
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .next()
+            .is_some_and(|keyword| keyword.eq_ignore_ascii_case("exists"))
+}
+
+fn check_unnecessary_order_by_in_scope(scope_node: &NodeRef<'_>, sql: &str) -> Option<Diagnostic> {
+    let (query_body, order_by_kind, limit_kind) = scope_query_body(scope_node, sql)?;
 
     if !has_child_of_kind(&query_body, limit_kind)
         && let Some(order_by_node) = find_child_of_kind(&query_body, order_by_kind)
@@ -176,6 +206,15 @@ order by id;
         }
     }
 
+    #[rstest]
+    #[case("SELECT (SELECT x FROM t ORDER BY x) AS v")]
+    #[case("SELECT /* c */ (SELECT x FROM t ORDER BY x) AS v")]
+    #[case("SELECT EXISTS(SELECT x FROM t ORDER BY x) AS v")]
+    #[case("SELECT exists /* c */ (SELECT x FROM t ORDER BY x) AS v")]
+    fn scalar_and_exists_subquery_order_by_is_flagged(#[case] sql: &str) {
+        assert_eq!(run_rule(&UnnecessaryOrderBy, sql).len(), 1);
+    }
+
     #[test]
     fn limit_or_final_order_by_is_not_flagged() {
         // Adding LIMIT to a CTE ORDER BY, or a top-level trailing ORDER BY, is not
@@ -184,6 +223,20 @@ order by id;
         let final_order_by = "SELECT id FROM t ORDER BY id";
         assert!(run_rule(&UnnecessaryOrderBy, cte_with_limit).is_empty());
         assert!(run_rule(&UnnecessaryOrderBy, final_order_by).is_empty());
+    }
+
+    #[rstest]
+    #[case("SELECT ARRAY(SELECT x FROM t ORDER BY x) AS xs")]
+    #[case("SELECT ARRAY(SELECT x FROM t ORDER BY x) AS xs FROM u")]
+    #[case("SELECT ARRAY /* c */ (SELECT x FROM t ORDER BY x) AS xs")]
+    #[case("SELECT ARRAY -- c\n (SELECT x FROM t ORDER BY x) AS xs")]
+    #[case("SELECT ARRAY\n(SELECT x FROM t ORDER BY x) AS xs")]
+    #[case("SELECT array(SELECT x FROM t ORDER BY x) AS xs")]
+    #[case("SELECT Array (SELECT x FROM t ORDER BY x) AS xs")]
+    fn array_subquery_order_by_is_not_flagged(#[case] sql: &str) {
+        // ARRAY(subquery) preserves the subquery's row order, so its ORDER BY has
+        // an effect even without LIMIT.
+        assert!(run_rule(&UnnecessaryOrderBy, sql).is_empty());
     }
 
     #[test]
