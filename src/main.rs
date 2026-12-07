@@ -524,20 +524,20 @@ fn analyse_and_fix(
     mode: Option<FixMode>,
 ) -> Analysis {
     let original = scan(module, sql, ignore);
-    let parse_error = original.error;
-    let unfixed = |diagnostics, skipped, parse_error| Analysis {
+    let mut parse_error = original.error;
+    let mut unfixed = |diagnostics, skipped| Analysis {
         diagnostics,
         fixed: None,
         skipped,
-        parse_error,
+        parse_error: parse_error.take(),
     };
     if mode.is_none() {
-        return unfixed(original.diagnostics, None, parse_error);
+        return unfixed(original.diagnostics, None);
     }
     let (fixed_sql, count) =
         apply_fixes_counted(sql, original.diagnostics.iter().filter_map(Diagnostic::fix));
     if count == 0 {
-        return unfixed(original.diagnostics, None, parse_error);
+        return unfixed(original.diagnostics, None);
     }
     let after = scan(module, &fixed_sql, ignore);
     if !after.syntax_ok {
@@ -546,7 +546,7 @@ fn analyse_and_fix(
         } else {
             SkipReason::InvalidInput
         };
-        return unfixed(original.diagnostics, Some(reason), parse_error);
+        return unfixed(original.diagnostics, Some(reason));
     }
     // `--diff` writes nothing, so the original diagnostics stay the report.
     let remaining = if mode == Some(FixMode::Write) {
