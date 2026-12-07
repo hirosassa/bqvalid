@@ -1,5 +1,14 @@
 use std::{cmp::Ord, fmt::Display};
 
+/// Where a CTE column's `SELECT` item sits in the source, for autofix.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SelectItem {
+    /// Name of the CTE whose select list holds the item.
+    pub cte: String,
+    /// Position of the item in the CTE's select list.
+    pub index: usize,
+}
+
 /// Represents a column in a SQL query
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColumnInfo {
@@ -10,6 +19,9 @@ pub struct ColumnInfo {
     pub original_column_name: Option<String>,
     pub row: usize,
     pub col: usize,
+    /// The select item that defines this column. `None` for columns that have
+    /// no item of their own, such as those expanded from `SELECT *`.
+    pub select_item: Option<SelectItem>,
 }
 
 impl ColumnInfo {
@@ -33,7 +45,14 @@ impl ColumnInfo {
             original_column_name,
             row: row.saturating_add(1),
             col: col.saturating_add(1),
+            select_item: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_select_item(mut self, item: SelectItem) -> Self {
+        self.select_item = Some(item);
+        self
     }
 }
 
@@ -64,6 +83,7 @@ impl Ord for ColumnInfo {
             .then_with(|| self.table_name.cmp(&other.table_name))
             .then_with(|| self.column_name.cmp(&other.column_name))
             .then_with(|| self.original_column_name.cmp(&other.original_column_name))
+            .then_with(|| self.select_item.cmp(&other.select_item))
     }
 }
 

@@ -39,6 +39,11 @@ fn is_star_kind(kind: &str) -> bool {
     matches!(kind, "ASTStar" | "ASTStarWithModifiers")
 }
 
+/// Case-fold an identifier and drop backquotes so `` `Id` `` matches `id`.
+pub fn normalize_name(name: &str) -> String {
+    name.trim_matches('`').to_lowercase()
+}
+
 /// Extract column name from a potentially qualified column reference
 /// e.g., "table.column" -> "column", "column" -> "column"
 pub fn extract_column_name(column_ref: &str) -> &str {
