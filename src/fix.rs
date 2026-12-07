@@ -1,0 +1,190 @@
+//! Autofix primitives: [`Fix`] / [`Edit`] describe a source rewrite and
+//! [`apply_fixes`] applies a batch of them to a SQL string.
+
+use googlesql::Module;
+use std::ops::Range;
+
+/// Replace `byte_range` of the source with `replacement`. Offsets are absolute
+/// byte offsets into the whole input (not relative to a statement).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    pub byte_range: Range<usize>,
+    pub replacement: String,
+}
+
+impl Edit {
+    /// An edit that deletes `byte_range`.
+    pub const fn delete(byte_range: Range<usize>) -> Self {
+        Self {
+            byte_range,
+            replacement: String::new(),
+        }
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        let (a, b) = (&self.byte_range, &other.byte_range);
+        // Empty ranges (pure insertions) at the same offset would otherwise be
+        // treated as non-overlapping and applied in an arbitrary order.
+        (a.start < b.end && b.start < a.end) || (a.is_empty() && b.is_empty() && a.start == b.start)
+    }
+
+    /// True when the range lies inside `sql` on UTF-8 character boundaries.
+    const fn is_valid_for(&self, sql: &str) -> bool {
+        let Range { start, end } = self.byte_range;
+        start <= end && sql.is_char_boundary(start) && sql.is_char_boundary(end)
+    }
+}
+
+/// A set of edits that must be applied together or not at all.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fix {
+    pub edits: Vec<Edit>,
+}
+
+impl Fix {
+    pub const fn new(edits: Vec<Edit>) -> Self {
+        Self { edits }
+    }
+
+    fn start(&self) -> usize {
+        self.edits
+            .iter()
+            .map(|e| e.byte_range.start)
+            .min()
+            .unwrap_or(usize::MAX)
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.edits
+            .iter()
+            .any(|a| other.edits.iter().any(|b| a.overlaps(b)))
+    }
+}
+
+/// Apply `fixes` to `sql` and return the rewritten text.
+///
+/// Fixes are considered in source order; a fix that overlaps one already
+/// accepted, or whose ranges fall outside `sql` or inside a multi-byte
+/// character, is skipped. The accepted edits are applied back to front so
+/// earlier offsets stay valid.
+pub fn apply_fixes(sql: &str, fixes: &[Fix]) -> String {
+    let mut ordered: Vec<&Fix> = fixes.iter().collect();
+    ordered.sort_by_key(|fix| fix.start());
+
+    let mut accepted: Vec<&Fix> = Vec::new();
+    for fix in ordered {
+        let in_bounds = fix
+            .edits
+            .iter()
+            .all(|e| e.is_valid_for(sql) && e.byte_range.end <= sql.len());
+        if in_bounds && !accepted.iter().any(|a| a.overlaps(fix)) {
+            accepted.push(fix);
+        }
+    }
+
+    let mut edits: Vec<&Edit> = accepted.iter().flat_map(|f| &f.edits).collect();
+    edits.sort_by_key(|e| std::cmp::Reverse(e.byte_range.start));
+
+    let mut result = sql.to_string();
+    for edit in edits {
+        result.replace_range(edit.byte_range.clone(), &edit.replacement);
+    }
+    result
+}
+
+/// True when `sql` parses as a complete script without a syntax error. Used to
+/// confirm that fixed output is still valid before it replaces the original.
+pub fn parses_cleanly(module: &mut Module, sql: &str) -> bool {
+    module
+        .parse_statements(sql)
+        .is_ok_and(|parsed| parsed.error().is_none())
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::arithmetic_side_effects,
+    reason = "test code"
+)]
+mod tests {
+    use super::*;
+
+    fn replace(range: Range<usize>, with: &str) -> Fix {
+        Fix::new(vec![Edit {
+            byte_range: range,
+            replacement: with.to_string(),
+        }])
+    }
+
+    #[test]
+    fn applies_edits_back_to_front() {
+        let fixes = [replace(0..1, "XX"), replace(4..5, "")];
+        assert_eq!(apply_fixes("abcde", &fixes), "XXbcd");
+    }
+
+    #[test]
+    fn input_order_does_not_matter() {
+        let fixes = [replace(4..5, ""), replace(0..1, "XX")];
+        assert_eq!(apply_fixes("abcde", &fixes), "XXbcd");
+    }
+
+    #[test]
+    fn overlapping_fix_is_skipped_keeping_the_first() {
+        let fixes = [replace(2..5, "Y"), replace(0..3, "X")];
+        assert_eq!(apply_fixes("abcdef", &fixes), "Xdef");
+    }
+
+    #[test]
+    fn adjacent_fixes_both_apply() {
+        let fixes = [replace(0..2, ""), replace(2..4, "")];
+        assert_eq!(apply_fixes("abcdef", &fixes), "ef");
+    }
+
+    #[test]
+    fn multi_edit_fix_is_atomic_when_one_edit_overlaps() {
+        let two_edits = Fix::new(vec![Edit::delete(0..1), Edit::delete(4..5)]);
+        let blocker = replace(3..6, "");
+        // `blocker` starts at 3, `two_edits` at 0, so two_edits wins and the
+        // blocker (overlapping its second edit) is dropped entirely.
+        assert_eq!(apply_fixes("abcdefg", &[blocker, two_edits]), "bcdfg");
+    }
+
+    #[test]
+    fn out_of_range_fix_is_ignored() {
+        assert_eq!(apply_fixes("abc", &[replace(2..9, "")]), "abc");
+    }
+
+    #[test]
+    fn inverted_range_is_ignored() {
+        #[allow(clippy::reversed_empty_ranges, reason = "deliberately invalid")]
+        let fix = replace(2..1, "");
+        assert_eq!(apply_fixes("abc", &[fix]), "abc");
+    }
+
+    #[test]
+    fn range_inside_a_multibyte_char_is_ignored() {
+        // "日" is 3 bytes; offset 1 is not a character boundary.
+        assert_eq!(apply_fixes("日本", &[replace(1..3, "")]), "日本");
+    }
+
+    #[test]
+    fn multibyte_text_is_edited_on_boundaries() {
+        assert_eq!(apply_fixes("日本語", &[replace(3..6, "")]), "日語");
+    }
+
+    #[test]
+    fn no_fixes_returns_input_unchanged() {
+        assert_eq!(apply_fixes("select 1", &[]), "select 1");
+    }
+
+    #[test]
+    fn parses_cleanly_distinguishes_valid_and_broken_sql() {
+        let mut module = crate::build_module().expect("googlesql module builds");
+        assert!(parses_cleanly(&mut module, "SELECT 1; SELECT 2"));
+        assert!(!parses_cleanly(&mut module, "SELECT FROM WHERE"));
+        assert!(!parses_cleanly(&mut module, "SELECT 1; SELECT FROM"));
+    }
+}
