@@ -117,6 +117,15 @@ enum SkipReason {
     InvalidOutput,
 }
 
+impl SkipReason {
+    const fn explanation(self) -> &'static str {
+        match self {
+            Self::InvalidInput => "the file has a syntax error",
+            Self::InvalidOutput => "the result would not parse cleanly",
+        }
+    }
+}
+
 struct Fixed {
     sql: String,
     count: usize,
@@ -397,16 +406,12 @@ fn process_sql(
             error
         ));
     }
-    match skipped {
-        Some(SkipReason::InvalidInput) => notes.push(format!(
-            "{}: skipping autofix because the file has a syntax error",
-            path.display()
-        )),
-        Some(SkipReason::InvalidOutput) => notes.push(format!(
-            "{}: skipping autofix because the result would not parse cleanly",
-            path.display()
-        )),
-        None => {}
+    if let Some(reason) = skipped {
+        notes.push(format!(
+            "{}: skipping autofix because {}",
+            path.display(),
+            reason.explanation()
+        ));
     }
     Processed {
         result: FileResult {
@@ -649,6 +654,18 @@ fn resolve_ignore_in(
     reason = "test code"
 )]
 mod tests {
+    #[test]
+    fn skip_reasons_explain_which_side_failed_to_parse() {
+        assert_eq!(
+            SkipReason::InvalidInput.explanation(),
+            "the file has a syntax error"
+        );
+        assert_eq!(
+            SkipReason::InvalidOutput.explanation(),
+            "the result would not parse cleanly"
+        );
+    }
+
     use super::*;
     use std::fs::{self, File};
     use tempfile::tempdir;
