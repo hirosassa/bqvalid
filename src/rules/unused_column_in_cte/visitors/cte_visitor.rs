@@ -461,4 +461,114 @@ mod tests {
         // Should have columns from cte1 (col1, col2) plus col3
         assert!(columns2.len() >= 3);
     }
+
+    fn facts_of(sql: &str, cte: &str) -> CteSelectFacts {
+        let ast = parse_sql(sql);
+        let mut context = AnalysisContext::new(sql);
+        for node in ast.pre_order() {
+            CteVisitor.visit(node, &mut context);
+        }
+        context.cte_selects.get(cte).unwrap().clone()
+    }
+
+    #[test]
+    fn select_item_records_cte_and_position_for_each_column() {
+        let sql = "WITH c AS (SELECT a, b AS x, t.d FROM t) SELECT 1 FROM c";
+        let ast = parse_sql(sql);
+        let mut context = AnalysisContext::new(sql);
+        for node in ast.pre_order() {
+            CteVisitor.visit(node, &mut context);
+        }
+        let positions: Vec<_> = context
+            .get_cte_columns("c")
+            .unwrap()
+            .iter()
+            .map(|c| c.select_item.clone().unwrap())
+            .map(|i| (i.cte, i.index))
+            .collect();
+        assert_eq!(
+            positions,
+            vec![("c".into(), 0), ("c".into(), 1), ("c".into(), 2)]
+        );
+        let facts = facts_of(sql, "c");
+        let texts: Vec<_> = facts
+            .items
+            .iter()
+            .map(|r| sql.get(r.clone()).unwrap())
+            .collect();
+        assert_eq!(texts, ["a", "b AS x", "t.d"]);
+    }
+
+    #[test]
+    fn star_expansion_has_no_select_item_but_still_counts_as_an_item() {
+        let sql = "WITH a AS (SELECT x FROM t), b AS (SELECT *, y FROM a) SELECT 1 FROM b";
+        let ast = parse_sql(sql);
+        let mut context = AnalysisContext::new(sql);
+        for node in ast.pre_order() {
+            CteVisitor.visit(node, &mut context);
+        }
+        let b = context.get_cte_columns("b").unwrap();
+        let expanded = b.iter().find(|c| c.column_name == "x").unwrap();
+        assert!(expanded.select_item.is_none());
+        let own = b.iter().find(|c| c.column_name == "y").unwrap();
+        assert_eq!(own.select_item.as_ref().unwrap().index, 1);
+        assert_eq!(facts_of(sql, "b").items.len(), 2);
+    }
+
+    #[rstest::rstest]
+    #[case::plain("WITH c AS (SELECT a, b FROM t) SELECT 1 FROM c", false)]
+    #[case::distinct("WITH c AS (SELECT DISTINCT a, b FROM t) SELECT 1 FROM c", true)]
+    #[case::as_struct("WITH c AS (SELECT AS STRUCT a, b FROM t) SELECT 1 FROM c", true)]
+    #[case::group_by_ordinal(
+        "WITH c AS (SELECT a, count(*) n FROM t GROUP BY 1) SELECT 1 FROM c",
+        true
+    )]
+    #[case::group_by_all(
+        "WITH c AS (SELECT a, count(*) n FROM t GROUP BY ALL) SELECT 1 FROM c",
+        true
+    )]
+    #[case::order_by_ordinal("WITH c AS (SELECT a, b FROM t ORDER BY 1) SELECT 1 FROM c", true)]
+    #[case::group_by_named(
+        "WITH c AS (SELECT a, count(*) n FROM t GROUP BY a) SELECT 1 FROM c",
+        false
+    )]
+    #[case::aggregate_without_group_by(
+        "WITH c AS (SELECT count(*) n, 1 one FROM t) SELECT 1 FROM c",
+        true
+    )]
+    #[case::aggregate_with_group_by_in_subquery_only(
+        "WITH c AS (SELECT count(*) n FROM (SELECT a FROM t GROUP BY a)) SELECT 1 FROM c",
+        true
+    )]
+    #[case::scalar_function("WITH c AS (SELECT upper(a) u, b FROM t) SELECT 1 FROM c", false)]
+    #[case::qualified_aggregate(
+        "WITH c AS (SELECT approx_count_distinct(a) n, 1 one FROM t) SELECT 1 FROM c",
+        true
+    )]
+    #[case::block_comment("WITH c AS (SELECT a, /* why */ b FROM t) SELECT 1 FROM c", true)]
+    #[case::line_comment("WITH c AS (SELECT a, -- why\n b FROM t) SELECT 1 FROM c", true)]
+    #[case::recursive("WITH RECURSIVE c AS (SELECT a, b FROM t) SELECT 1 FROM c", true)]
+    #[case::comment_after_list("WITH c AS (SELECT a, b FROM t -- tail\n) SELECT 1 FROM c", false)]
+    fn cte_shape_blocking(#[case] sql: &str, #[case] blocked: bool) {
+        assert_eq!(facts_of(sql, "c").blocked, blocked, "{sql}");
+    }
+
+    #[test]
+    fn clause_mentions_are_collected_case_insensitively() {
+        let sql = "WITH c AS (SELECT a, b, c1, d, sum(a) OVER (PARTITION BY `Pcol`) s \
+                   FROM t WHERE w > 1 GROUP BY a HAVING Hv > 1 WINDOW w2 AS (ORDER BY ocol)) \
+                   SELECT 1 FROM c";
+        let names = facts_of(sql, "c").protected_names;
+        for pinned in ["a", "pcol", "hv", "ocol"] {
+            assert!(names.contains(pinned), "{pinned} missing from {names:?}");
+        }
+        // plain select items and WHERE are not pinning clauses
+        assert!(!names.contains("b") && !names.contains("w"), "{names:?}");
+    }
+
+    #[test]
+    fn duplicate_cte_names_block_both() {
+        let sql = "WITH c AS (SELECT a FROM t) SELECT a FROM (WITH c AS (SELECT a FROM u) SELECT a FROM c)";
+        assert!(facts_of(sql, "c").blocked);
+    }
 }
