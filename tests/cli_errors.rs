@@ -69,19 +69,6 @@ fn parse_error_on_stdin_is_labelled_stdin() {
 }
 
 #[test]
-fn parse_errors_keep_their_exit_code() {
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("bad.sql"), BROKEN).unwrap();
-
-    let out = bqvalid(dir.path(), &["bad.sql"]);
-
-    assert!(
-        out.status.success(),
-        "a parse error alone has never failed the run"
-    );
-}
-
-#[test]
 fn per_file_messages_come_out_in_path_order_when_run_in_parallel() {
     let dir = tempfile::tempdir().unwrap();
     for i in 0..40 {

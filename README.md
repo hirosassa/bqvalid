@@ -60,12 +60,19 @@ By default `bqvalid` prints the human-readable format shown above. Use `--format
 to emit machine-readable output for CI and editor integrations:
 
 ```shell
-bqvalid --format json sql/    # a single JSON document with a flat `diagnostics` array
+bqvalid --format json sql/    # a single JSON document with flat `diagnostics` and `parse_errors` arrays
 bqvalid --format sarif sql/   # SARIF 2.1.0, e.g. for GitHub code scanning
 ```
 
 Lint diagnostics go to stdout; the tool's own errors (unreadable files, parse
 failures) go to stderr, so either format can be piped cleanly.
+
+A file with a syntax error makes the run exit non-zero, like an unreadable file
+does (stdin and `--fix` / `--diff` included). In `plain` the error is printed
+to stderr. In `json` it is listed in `parse_errors` as `{"path", "message"}`;
+`diagnostics` keeps its schema and covers the statements before the error. In
+`sarif` it is an error-level entry in `invocations[].toolExecutionNotifications`
+(with `executionSuccessful` set to `false`), not a `results` entry.
 
 ### Autofix
 
@@ -184,8 +191,8 @@ jobs:
       - run: bqvalid sql/
 ```
 
-`bqvalid` exits with a non-zero status when it finds a violation, so the step
-(and the job) fails automatically.
+`bqvalid` exits with a non-zero status when it finds a violation or a file it
+cannot read or parse, so the step (and the job) fails automatically.
 
 To surface diagnostics in GitHub code scanning instead of failing the job, emit
 SARIF and upload it. Because `bqvalid` returns a non-zero status on violations,

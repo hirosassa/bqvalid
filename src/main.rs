@@ -399,7 +399,7 @@ fn process_sql(
         parse_error,
     } = analyse_and_fix(module, &sql, ignore, mode);
     let mut notes = Vec::new();
-    if let Some(error) = parse_error {
+    if let Some(error) = &parse_error {
         notes.push(format!(
             "{}: Error parsing SQL input: {}",
             path.display(),
@@ -418,6 +418,7 @@ fn process_sql(
             path,
             diagnostics,
             read_error: None,
+            parse_error,
         },
         source: if fix { sql } else { String::new() },
         fixed,
@@ -499,11 +500,13 @@ fn analyse_paths(
                     path: path.clone(),
                     diagnostics: Vec::new(),
                     read_error: None,
+                    parse_error: None,
                 }),
                 (Err(e), _) => Processed::unfixed(FileResult {
                     path: path.clone(),
                     diagnostics: Vec::new(),
                     read_error: Some(e.to_string()),
+                    parse_error: None,
                 }),
             },
         )
