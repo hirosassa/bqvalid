@@ -164,10 +164,11 @@ fn main() -> ExitCode {
             None => return ExitCode::FAILURE,
         }
     } else {
-        (
-            analyse_paths(collect_targets(args.files), &ignore, fix_mode),
-            true,
-        )
+        let (targets, walk_errors) = collect_targets(args.files);
+        let mut processed = analyse_paths(targets, &ignore, fix_mode);
+        processed.extend(walk_errors.into_iter().map(Processed::unfixed));
+        processed.sort_by(|a, b| a.result.path.cmp(&b.result.path));
+        (processed, true)
     };
 
     let mut err = io::stderr().lock();
@@ -427,29 +428,42 @@ fn process_sql(
 }
 
 /// Expand the CLI file arguments into the set of `.sql` files to analyse,
-/// walking directories recursively. Walk errors are logged to stderr and
-/// skipped. A file reached more than once (`a.sql a.sql`, or a directory plus a
-/// file inside it) is kept once, at its first occurrence: analysing it twice
-/// would make `--fix` race with itself and `--diff` print the patch twice.
-fn collect_targets(files: Vec<String>) -> Vec<PathBuf> {
+/// walking directories recursively. A walk error (a nonexistent path, an
+/// unreadable directory) does not stop the walk; it is returned as a
+/// `FileResult` with `read_error` set so it fails the run and reaches the
+/// machine-readable formats. A file reached more than once (`a.sql a.sql`, or a
+/// directory plus a file inside it) is kept once, at its first occurrence:
+/// analysing it twice would make `--fix` race with itself and `--diff` print the
+/// patch twice.
+fn collect_targets(files: Vec<String>) -> (Vec<PathBuf>, Vec<FileResult>) {
     let mut seen = HashSet::new();
-    files
-        .into_iter()
-        .flat_map(|f| {
-            WalkDir::new(f)
-                .into_iter()
-                .filter_map(|e| match e {
-                    Ok(entry) => Some(entry),
-                    Err(err) => {
-                        eprintln!("Error walking path: {}", err);
-                        None
+    let mut walk_errors = Vec::new();
+    let mut targets = Vec::new();
+    for file in files {
+        for entry in WalkDir::new(&file) {
+            match entry {
+                Ok(entry) if is_sql(&entry) => {
+                    let path = entry.into_path();
+                    if seen.insert(fs::canonicalize(&path).unwrap_or_else(|_| path.clone())) {
+                        targets.push(path);
                     }
-                })
-                .filter(is_sql)
-                .map(DirEntry::into_path)
-        })
-        .filter(|path| seen.insert(fs::canonicalize(path).unwrap_or_else(|_| path.clone())))
-        .collect()
+                }
+                Ok(_) => {}
+                Err(err) => walk_errors.push(FileResult {
+                    path: err
+                        .path()
+                        .map_or_else(|| PathBuf::from(&file), Path::to_path_buf),
+                    diagnostics: Vec::new(),
+                    read_error: Some(
+                        err.io_error()
+                            .map_or_else(|| err.to_string(), ToString::to_string),
+                    ),
+                    parse_error: None,
+                }),
+            }
+        }
+    }
+    (targets, walk_errors)
 }
 
 fn is_sql(entry: &DirEntry) -> bool {
@@ -1255,11 +1269,9 @@ where
             [dir_arg.as_str(), dir_arg.as_str()],
         ] {
             let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-            assert_eq!(
-                collect_targets(args.clone()),
-                vec![file.clone()],
-                "{args:?}"
-            );
+            let (targets, walk_errors) = collect_targets(args.clone());
+            assert_eq!(targets, vec![file.clone()], "{args:?}");
+            assert!(walk_errors.is_empty(), "{args:?}");
         }
     }
 
