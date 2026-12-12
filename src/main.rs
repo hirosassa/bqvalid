@@ -232,6 +232,19 @@ struct Processed {
     /// Per-file stderr messages (parse error, skipped autofix) in emission
     /// order, collected so they can be printed after the results are sorted.
     notes: Vec<String>,
+    /// What acting on the fix produced, once it has been acted on. File
+    /// workers settle their own file so the source and fixed text are freed
+    /// right away; stdin is settled by `apply_outcomes`.
+    settled: Option<Settled>,
+}
+
+/// The output of acting on one file's fix: the stdout and stderr text to emit
+/// (kept per file so the sorted, sequential pass can still print it in path
+/// order) and whether the write failed.
+struct Settled {
+    stdout: String,
+    stderr: String,
+    write_failed: bool,
 }
 
 impl Processed {
@@ -242,6 +255,7 @@ impl Processed {
             source: String::new(),
             fixed: None,
             notes: Vec::new(),
+            settled: None,
         }
     }
 }
@@ -263,40 +277,61 @@ fn apply_outcomes<O: Write, E: Write>(
     let mut write_failed = false;
     let cwd = std::env::current_dir()?;
     for p in processed {
-        let path = p.result.path.display().to_string();
-        let Some(fixed) = &mut p.fixed else {
-            if mode == FixMode::Write && !is_files {
-                write!(out, "{}", p.source)?;
-            }
-            continue;
-        };
-        match (mode, is_files) {
-            (FixMode::Diff, _) => {
-                let patch_path = patch_path(&p.result.path, &cwd);
-                write!(out, "{}", unified_diff(&patch_path, &p.source, &fixed.sql))?;
-            }
-            (FixMode::Write, false) => {
-                write!(out, "{}", fixed.sql)?;
-                p.result.diagnostics = std::mem::take(&mut fixed.remaining);
-            }
-            (FixMode::Write, true) => match write_fixed(&p.result.path, &p.source, &fixed.sql) {
-                Ok(Written::Done) => {
-                    writeln!(err, "{}: fixed {} issue(s)", path, fixed.count)?;
-                    p.result.diagnostics = std::mem::take(&mut fixed.remaining);
-                }
-                Ok(Written::Changed) => writeln!(
-                    err,
-                    "{}: Warning: file changed since it was read; skipping autofix",
-                    path
-                )?,
-                Err(e) => {
-                    writeln!(err, "{}: Error writing file: {}", path, e)?;
-                    write_failed = true;
-                }
-            },
-        }
+        let settled = p
+            .settled
+            .take()
+            .unwrap_or_else(|| settle(p, mode, is_files, &cwd));
+        write!(out, "{}", settled.stdout)?;
+        write!(err, "{}", settled.stderr)?;
+        write_failed |= settled.write_failed;
     }
     Ok(write_failed)
+}
+
+/// Act on one file's fix (write it, or format its diff) and release the source
+/// and fixed text. Safe to run on a worker thread; the caller emits the result.
+fn settle(p: &mut Processed, mode: FixMode, is_files: bool, cwd: &Path) -> Settled {
+    let source = std::mem::take(&mut p.source);
+    let fixed = p.fixed.take();
+    let mut settled = Settled {
+        stdout: String::new(),
+        stderr: String::new(),
+        write_failed: false,
+    };
+    let path = p.result.path.display().to_string();
+    let Some(mut fixed) = fixed else {
+        if mode == FixMode::Write && !is_files {
+            settled.stdout = source;
+        }
+        return settled;
+    };
+    match (mode, is_files) {
+        (FixMode::Diff, _) => {
+            let patch_path = patch_path(&p.result.path, cwd);
+            settled.stdout = unified_diff(&patch_path, &source, &fixed.sql);
+        }
+        (FixMode::Write, false) => {
+            settled.stdout = fixed.sql;
+            p.result.diagnostics = std::mem::take(&mut fixed.remaining);
+        }
+        (FixMode::Write, true) => match write_fixed(&p.result.path, &source, &fixed.sql) {
+            Ok(Written::Done) => {
+                settled.stderr = format!("{}: fixed {} issue(s)\n", path, fixed.count);
+                p.result.diagnostics = std::mem::take(&mut fixed.remaining);
+            }
+            Ok(Written::Changed) => {
+                settled.stderr = format!(
+                    "{}: Warning: file changed since it was read; skipping autofix\n",
+                    path
+                );
+            }
+            Err(e) => {
+                settled.stderr = format!("{}: Error writing file: {}\n", path, e);
+                settled.write_failed = true;
+            }
+        },
+    }
+    settled
 }
 
 /// The path to put in a patch header: relative to `cwd`, without `./` segments
@@ -424,6 +459,7 @@ fn process_sql(
         source: if fix { sql } else { String::new() },
         fixed,
         notes,
+        settled: None,
     }
 }
 
@@ -502,13 +538,22 @@ fn analyse_paths(
     ignore: &HashSet<String>,
     mode: Option<FixMode>,
 ) -> Vec<Processed> {
+    // A missing cwd is left for `apply_outcomes`, which reports it; settling is
+    // then deferred to its sequential pass.
+    let cwd = mode.and_then(|_| std::env::current_dir().ok());
     let mut processed: Vec<Processed> = paths
         .par_iter()
         .map_init(
             || new_module().map(Box::new),
             |module, path| match (fs::read_to_string(path), module.as_mut()) {
                 (Ok(sql), Some(module)) => {
-                    process_sql(module.as_mut(), path.clone(), sql, ignore, mode)
+                    let mut p = process_sql(module.as_mut(), path.clone(), sql, ignore, mode);
+                    // Settling here parallelises the writes and frees the
+                    // texts per file instead of once every file is analysed.
+                    if let (Some(mode), Some(cwd)) = (mode, &cwd) {
+                        p.settled = Some(settle(&mut p, mode, true, cwd));
+                    }
+                    p
                 }
                 (Ok(_), None) => Processed::unfixed(FileResult {
                     path: path.clone(),
@@ -1176,8 +1221,14 @@ where
         let dir = tempdir().unwrap();
         let path = dir.path().join("a.sql");
         fs::write(&path, DIRTY).unwrap();
-        let mut processed =
-            analyse_paths(vec![path.clone()], &HashSet::new(), Some(FixMode::Write));
+        let mut module = new_module().expect("googlesql module builds");
+        let mut processed = vec![process_sql(
+            &mut module,
+            path.clone(),
+            DIRTY.to_string(),
+            &HashSet::new(),
+            Some(FixMode::Write),
+        )];
         // Someone edits the file between the analysis and the write-back.
         let edited = format!("{DIRTY}\n-- edited meanwhile\n");
         fs::write(&path, &edited).unwrap();
@@ -1254,6 +1305,54 @@ where
                 .is_symlink()
         );
         assert_eq!(fs::read_to_string(&real).unwrap(), FIXED);
+    }
+
+    #[test]
+    fn workers_write_and_release_the_texts_before_the_sequential_pass() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("q.sql");
+        fs::write(&path, DIRTY).unwrap();
+
+        let processed = analyse_paths(vec![path.clone()], &HashSet::new(), Some(FixMode::Write));
+
+        // Written by the worker already, with nothing left holding the texts.
+        assert_eq!(fs::read_to_string(&path).unwrap(), FIXED);
+        assert!(processed[0].source.is_empty());
+        assert!(processed[0].fixed.is_none());
+        let settled = processed[0].settled.as_ref().expect("settled by worker");
+        assert!(settled.stderr.contains("fixed 1 issue(s)"));
+    }
+
+    #[test]
+    fn diff_output_stays_in_path_order_across_workers() {
+        let dir = tempdir().unwrap();
+        let paths: Vec<PathBuf> = ["c.sql", "a.sql", "b.sql"]
+            .iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                fs::write(&path, DIRTY).unwrap();
+                path
+            })
+            .collect();
+        let mut processed = analyse_paths(paths, &HashSet::new(), Some(FixMode::Diff));
+        let mut out = Vec::new();
+
+        apply_outcomes(
+            &mut processed,
+            FixMode::Diff,
+            true,
+            &mut out,
+            &mut Vec::new(),
+        )
+        .unwrap();
+
+        let out = String::from_utf8(out).unwrap();
+        let headers: Vec<&str> = out
+            .lines()
+            .filter(|l| l.starts_with("+++ "))
+            .map(|l| l.rsplit('/').next().unwrap_or(l))
+            .collect();
+        assert_eq!(headers, vec!["a.sql", "b.sql", "c.sql"]);
     }
 
     #[test]
