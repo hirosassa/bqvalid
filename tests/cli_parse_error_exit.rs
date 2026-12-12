@@ -185,7 +185,7 @@ fn sarif_is_successful_for_clean_input() {
 }
 
 /// `read_to_string` rejects invalid UTF-8, giving a deterministic unreadable
-/// file that still exists (a nonexistent path is a walk error, not a read error).
+/// file that still exists (a nonexistent path is covered in cli_walk_error.rs).
 fn write_unreadable(dir: &Path, name: &str) {
     fs::write(dir.join(name), [0xff, 0xfe, 0xfd]).unwrap();
 }

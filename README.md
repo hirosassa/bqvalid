@@ -81,6 +81,11 @@ like `parse_errors`) in `json`, or as an error-level
 `sarif`. Neither ever appears in `diagnostics` / `results`. The run exits
 non-zero as before.
 
+A path argument that does not exist (or a directory that cannot be walked) is
+treated the same way as an unreadable file: it is reported on stderr, listed in
+`read_errors` / `toolExecutionNotifications`, and makes the run exit non-zero
+(including with `--fix` / `--diff`). The remaining paths are still analysed.
+
 ### Autofix
 
 `--fix` rewrites files in place for the rules that can be fixed automatically,
@@ -198,8 +203,8 @@ jobs:
       - run: bqvalid sql/
 ```
 
-`bqvalid` exits with a non-zero status when it finds a violation or a file it
-cannot read or parse, so the step (and the job) fails automatically.
+`bqvalid` exits with a non-zero status when it finds a violation, a path that
+does not exist, or a file it cannot read or parse, so the step (and the job) fails automatically.
 
 To surface diagnostics in GitHub code scanning instead of failing the job, emit
 SARIF and upload it. Because `bqvalid` returns a non-zero status on violations,
