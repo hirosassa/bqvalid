@@ -17,7 +17,7 @@ use std::path::PathBuf;
 pub enum OutputFormat {
     /// Human-readable `row:col: message` (optionally path-prefixed). Default.
     Plain,
-    /// A single JSON document with a flat `diagnostics` array.
+    /// A single JSON document with flat `diagnostics` and `parse_errors` arrays.
     Json,
     /// SARIF 2.1.0, for GitHub code scanning and editor integrations.
     Sarif,
@@ -28,23 +28,30 @@ pub enum OutputFormat {
 pub struct FileDiagnostics<'a> {
     pub path: &'a str,
     pub diagnostics: &'a [Diagnostic],
+    /// The syntax error that stopped parsing this file, if any.
+    pub parse_error: Option<&'a str>,
 }
 
-/// Result of analysing a single input. For the stdin path the `path` is a
-/// placeholder such as `<stdin>`. `read_error` is set when the file could not
-/// be read; in that case `diagnostics` is empty.
+/// Result of analysing a single input.
+///
+/// For the stdin path the `path` is a placeholder such as `<stdin>`.
+/// `read_error` is set when the file could not be read; in that case
+/// `diagnostics` is empty. `parse_error` is set when the text has a syntax
+/// error; `diagnostics` then only covers the statements that parsed before it.
 pub struct FileResult {
     pub path: PathBuf,
     pub diagnostics: Vec<Diagnostic>,
     pub read_error: Option<String>,
+    pub parse_error: Option<String>,
 }
 
 /// Render `results` in the selected `format`.
 ///
 /// Lint diagnostics go to `out` (stdout, pipeable), while the tool's own read
 /// failures go to `err` (stderr), so the two never mix on the same pipe.
-/// Returns `true` when any diagnostic or read error was seen, so the caller can
-/// pick the exit code.
+/// Returns `true` when any diagnostic, read error or syntax error was seen, so
+/// the caller can pick the exit code. In the `plain` format a syntax error is
+/// reported by the caller on stderr; the machine formats carry it themselves.
 ///
 /// `show_paths` only affects the `plain` format: the files path prefixes each
 /// line with the file path, while the stdin path (a single result) does not.
@@ -68,7 +75,7 @@ pub fn emit<O: Write, E: Write>(
             )?;
             has_problem = true;
         }
-        if !result.diagnostics.is_empty() {
+        if !result.diagnostics.is_empty() || result.parse_error.is_some() {
             has_problem = true;
         }
     }
@@ -88,6 +95,7 @@ pub fn emit<O: Write, E: Write>(
                 .map(|(r, path)| FileDiagnostics {
                     path,
                     diagnostics: &r.diagnostics,
+                    parse_error: r.parse_error.as_deref(),
                 })
                 .collect();
             match format {
@@ -131,10 +139,12 @@ fn write_json_value<W: Write>(out: &mut W, value: &Value) -> io::Result<()> {
     writeln!(out)
 }
 
-/// Write all diagnostics as a single JSON document with a flat `diagnostics` array.
+/// Write all diagnostics as a single JSON document with a flat `diagnostics`
+/// array, plus a `parse_errors` array with one `{path, message}` entry per file
+/// that has a syntax error.
 ///
-/// Each entry carries its file path, rule id, severity and 1-based coordinates
-/// so CI tooling can consume them without parsing the plain text.
+/// Each diagnostic carries its file path, rule id, severity and 1-based
+/// coordinates so CI tooling can consume them without parsing the plain text.
 pub fn write_json<W: Write>(out: &mut W, files: &[FileDiagnostics]) -> io::Result<()> {
     let diagnostics: Vec<Value> = files
         .iter()
@@ -152,7 +162,18 @@ pub fn write_json<W: Write>(out: &mut W, files: &[FileDiagnostics]) -> io::Resul
         })
         .collect();
 
-    write_json_value(out, &json!({ "diagnostics": diagnostics }))
+    let parse_errors: Vec<Value> = files
+        .iter()
+        .filter_map(|file| {
+            file.parse_error
+                .map(|message| json!({ "path": file.path, "message": message }))
+        })
+        .collect();
+
+    write_json_value(
+        out,
+        &json!({ "diagnostics": diagnostics, "parse_errors": parse_errors }),
+    )
 }
 
 /// Write all diagnostics as a SARIF 2.1.0 document. `version` is the tool
@@ -175,6 +196,23 @@ pub fn write_sarif<W: Write>(
                             "artifactLocation": { "uri": file.path },
                             "region": { "startLine": d.row(), "startColumn": d.col() },
                         }
+                    }],
+                })
+            })
+        })
+        .collect();
+
+    // A syntax error is a failure of the tool run, not a finding about the
+    // code, so it is a tool notification rather than a result.
+    let notifications: Vec<Value> = files
+        .iter()
+        .filter_map(|file| {
+            file.parse_error.map(|message| {
+                json!({
+                    "level": "error",
+                    "message": { "text": message },
+                    "locations": [{
+                        "physicalLocation": { "artifactLocation": { "uri": file.path } }
                     }],
                 })
             })
@@ -204,6 +242,10 @@ pub fn write_sarif<W: Write>(
             },
             "columnKind": "unicodeCodePoints",
             "results": results,
+            "invocations": [{
+                "executionSuccessful": notifications.is_empty(),
+                "toolExecutionNotifications": notifications,
+            }],
         }],
     });
 
@@ -252,6 +294,7 @@ mod tests {
         let files = vec![FileDiagnostics {
             path: "a.sql",
             diagnostics: &diags,
+            parse_error: None,
         }];
         let doc = render_json(&files);
 
@@ -278,10 +321,12 @@ mod tests {
             FileDiagnostics {
                 path: "a.sql",
                 diagnostics: &a,
+                parse_error: None,
             },
             FileDiagnostics {
                 path: "b.sql",
                 diagnostics: &b,
+                parse_error: None,
             },
         ];
         let doc = render_json(&files);
@@ -301,6 +346,7 @@ mod tests {
         let files = vec![FileDiagnostics {
             path: "a.sql",
             diagnostics: &diags,
+            parse_error: None,
         }];
         let doc = render_sarif(&files, "1.2.3");
 
@@ -318,6 +364,7 @@ mod tests {
         let files = vec![FileDiagnostics {
             path: "a.sql",
             diagnostics: &diags,
+            parse_error: None,
         }];
         let doc = render_sarif(&files, "1.2.3");
 
@@ -330,6 +377,7 @@ mod tests {
         let files = vec![FileDiagnostics {
             path: "a.sql",
             diagnostics: &diags,
+            parse_error: None,
         }];
         let doc = render_sarif(&files, "1.2.3");
 
@@ -360,10 +408,12 @@ mod tests {
             FileDiagnostics {
                 path: "a.sql",
                 diagnostics: &a,
+                parse_error: None,
             },
             FileDiagnostics {
                 path: "b.sql",
                 diagnostics: &b,
+                parse_error: None,
             },
         ];
         let doc = render_sarif(&files, "1.2.3");
@@ -386,6 +436,7 @@ mod tests {
                 Diagnostic::new("test_rule", Severity::Warning, 2, 3, "second".to_string()),
             ],
             read_error: None,
+            parse_error: None,
         }];
 
         let mut out = Vec::new();
@@ -427,11 +478,13 @@ mod tests {
                     "some warning".to_string(),
                 )],
                 read_error: None,
+                parse_error: None,
             },
             FileResult {
                 path: PathBuf::from("missing.sql"),
                 diagnostics: Vec::new(),
                 read_error: Some("no such file".to_string()),
+                parse_error: None,
             },
         ];
 
@@ -478,6 +531,7 @@ mod tests {
             path: PathBuf::from("clean.sql"),
             diagnostics: Vec::new(),
             read_error: None,
+            parse_error: None,
         }];
 
         let mut out = Vec::new();
@@ -513,11 +567,13 @@ mod tests {
                     "some warning".to_string(),
                 )],
                 read_error: None,
+                parse_error: None,
             },
             FileResult {
                 path: PathBuf::from("missing.sql"),
                 diagnostics: Vec::new(),
                 read_error: Some("no such file".to_string()),
+                parse_error: None,
             },
         ];
 
@@ -560,6 +616,7 @@ mod tests {
                 "bad".to_string(),
             )],
             read_error: None,
+            parse_error: None,
         }];
 
         let mut out = Vec::new();
@@ -588,6 +645,7 @@ mod tests {
             path: PathBuf::from("clean.sql"),
             diagnostics: Vec::new(),
             read_error: None,
+            parse_error: None,
         }];
 
         let mut out = Vec::new();
@@ -607,5 +665,102 @@ mod tests {
         let doc: Value = serde_json::from_slice(&out).unwrap();
         assert!(doc["diagnostics"].as_array().unwrap().is_empty());
         assert!(err.is_empty());
+    }
+
+    fn broken_result() -> FileResult {
+        FileResult {
+            path: PathBuf::from("bad.sql"),
+            diagnostics: Vec::new(),
+            read_error: None,
+            parse_error: Some("Syntax error".to_string()),
+        }
+    }
+
+    #[test]
+    fn emit_flags_a_parse_error_as_a_problem_in_every_format() {
+        for format in [OutputFormat::Plain, OutputFormat::Json, OutputFormat::Sarif] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let has_problem = emit(
+                &[broken_result()],
+                format,
+                "1.2.3",
+                true,
+                &mut out,
+                &mut err,
+            )
+            .unwrap();
+            assert!(has_problem, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn emit_plain_leaves_parse_errors_to_the_caller() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        emit(
+            &[broken_result()],
+            OutputFormat::Plain,
+            "1.2.3",
+            true,
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        assert!(out.is_empty());
+        assert!(err.is_empty());
+    }
+
+    #[test]
+    fn json_lists_a_parse_error_next_to_the_diagnostics() {
+        let diags = sample();
+        let files = vec![
+            FileDiagnostics {
+                path: "a.sql",
+                diagnostics: &diags,
+                parse_error: None,
+            },
+            FileDiagnostics {
+                path: "bad.sql",
+                diagnostics: &[],
+                parse_error: Some("Syntax error"),
+            },
+        ];
+        let doc = render_json(&files);
+
+        assert_eq!(doc["diagnostics"].as_array().unwrap().len(), 2);
+        let errors = doc["parse_errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["path"], "bad.sql");
+        assert_eq!(errors[0]["message"], "Syntax error");
+    }
+
+    #[test]
+    fn sarif_records_a_parse_error_as_a_failed_invocation() {
+        let diags = sample();
+        let files = vec![
+            FileDiagnostics {
+                path: "a.sql",
+                diagnostics: &diags,
+                parse_error: None,
+            },
+            FileDiagnostics {
+                path: "bad.sql",
+                diagnostics: &[],
+                parse_error: Some("Syntax error"),
+            },
+        ];
+        let doc = render_sarif(&files, "1.2.3");
+        let run = &doc["runs"][0];
+
+        assert_eq!(run["results"].as_array().unwrap().len(), 2);
+        let invocation = &run["invocations"][0];
+        assert_eq!(invocation["executionSuccessful"], false);
+        let notes = invocation["toolExecutionNotifications"].as_array().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["level"], "error");
+        assert_eq!(notes[0]["message"]["text"], "Syntax error");
+        assert_eq!(
+            notes[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+            "bad.sql"
+        );
     }
 }
