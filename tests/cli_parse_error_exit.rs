@@ -183,3 +183,73 @@ fn sarif_is_successful_for_clean_input() {
             .is_empty()
     );
 }
+
+/// `read_to_string` rejects invalid UTF-8, giving a deterministic unreadable
+/// file that still exists (a nonexistent path is a walk error, not a read error).
+fn write_unreadable(dir: &Path, name: &str) {
+    fs::write(dir.join(name), [0xff, 0xfe, 0xfd]).unwrap();
+}
+
+#[test]
+fn json_lists_an_unreadable_file_in_read_errors_next_to_parse_errors() {
+    let dir = dir_with(&[("bad.sql", BROKEN)]);
+    write_unreadable(dir.path(), "unreadable.sql");
+    let out = bqvalid(dir.path(), &["--format", "json", "."]);
+
+    assert!(!out.status.success());
+    let doc = json_of(&out);
+    assert!(doc["diagnostics"].as_array().unwrap().is_empty());
+    assert_eq!(doc["parse_errors"].as_array().unwrap().len(), 1);
+    let errors = doc["read_errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert!(
+        errors[0]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("unreadable.sql")
+    );
+    assert!(!errors[0]["message"].as_str().unwrap().is_empty());
+}
+
+#[test]
+fn json_read_errors_is_empty_for_clean_input() {
+    let dir = dir_with(&[("ok.sql", CLEAN)]);
+    let out = bqvalid(dir.path(), &["--format", "json", "ok.sql"]);
+
+    assert!(out.status.success());
+    assert!(json_of(&out)["read_errors"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn sarif_reports_an_unreadable_file_as_a_notification_not_a_result() {
+    let dir = dir_with(&[("ok.sql", CLEAN)]);
+    write_unreadable(dir.path(), "unreadable.sql");
+    let out = bqvalid(
+        dir.path(),
+        &["--format", "sarif", "ok.sql", "unreadable.sql"],
+    );
+
+    assert!(!out.status.success());
+    let run = &json_of(&out)["runs"][0];
+    assert!(run["results"].as_array().unwrap().is_empty());
+    let invocation = &run["invocations"][0];
+    assert_eq!(invocation["executionSuccessful"], false);
+    let notification = &invocation["toolExecutionNotifications"][0];
+    assert_eq!(notification["level"], "error");
+    assert_eq!(
+        notification["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "unreadable.sql"
+    );
+}
+
+#[test]
+fn plain_keeps_reporting_an_unreadable_file_on_stderr_only() {
+    let dir = dir_with(&[("ok.sql", CLEAN)]);
+    write_unreadable(dir.path(), "unreadable.sql");
+    let out = bqvalid(dir.path(), &["ok.sql", "unreadable.sql"]);
+
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("unreadable.sql: Error reading file"));
+}

@@ -60,7 +60,7 @@ By default `bqvalid` prints the human-readable format shown above. Use `--format
 to emit machine-readable output for CI and editor integrations:
 
 ```shell
-bqvalid --format json sql/    # a single JSON document with flat `diagnostics` and `parse_errors` arrays
+bqvalid --format json sql/    # a single JSON document with flat `diagnostics`, `parse_errors` and `read_errors` arrays
 bqvalid --format sarif sql/   # SARIF 2.1.0, e.g. for GitHub code scanning
 ```
 
@@ -73,6 +73,13 @@ to stderr. In `json` it is listed in `parse_errors` as `{"path", "message"}`;
 `diagnostics` keeps its schema and covers the statements before the error. In
 `sarif` it is an error-level entry in `invocations[].toolExecutionNotifications`
 (with `executionSuccessful` set to `false`), not a `results` entry.
+
+A file that cannot be read is reported the same way: still one line on stderr in
+every format, and additionally listed in `read_errors` (`{"path", "message"}`,
+like `parse_errors`) in `json`, or as an error-level
+`toolExecutionNotifications` entry with `executionSuccessful` set to `false` in
+`sarif`. Neither ever appears in `diagnostics` / `results`. The run exits
+non-zero as before.
 
 ### Autofix
 
