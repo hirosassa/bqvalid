@@ -19,6 +19,7 @@ the config file (see
 | Contains unused columns in CTE | `unused_column_in_cte` | Warning |
 | Unnecessary ORDER BY in CTE or subquery | `unnecessary_order_by` | Warning |
 | Invalid GROUP BY usage | `invalid_group_by` | Error |
+| Duplicate alias in a SELECT list | `duplicate_alias` | Error |
 
 ## Applying a function to a partition column in a filter
 
@@ -301,4 +302,34 @@ SELECT
   col3
 FROM
   my_table
+```
+
+## Duplicate alias in a SELECT list
+
+Giving two columns of the same SELECT list the same alias is ambiguous: BigQuery
+rejects the query as soon as the name is referenced from an outer query, a CTE
+consumer, or a `GROUP BY` / `ORDER BY`. Because the failure only shows up
+downstream, the duplicate is easy to miss when the query is written.
+
+Aliases are compared case-insensitively, as BigQuery does. Columns without an
+alias are not compared, so `SELECT t1.id, t2.id` is left alone. Each `SELECT` is
+checked on its own, so the same alias in a CTE and in the query that reads it is
+fine.
+
+### Example
+
+```sql
+-- Invalid: `x` and `X` are the same alias
+SELECT
+  col1 AS x,
+  col2 AS X
+FROM
+  table1
+
+-- Valid: distinct aliases
+SELECT
+  col1 AS x,
+  col2 AS y
+FROM
+  table1
 ```
