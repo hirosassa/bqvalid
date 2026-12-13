@@ -1,3 +1,4 @@
+pub mod ambiguous_or_and;
 pub mod apply_function_to_partition_column;
 pub mod compare_table_suffix_with_subquery;
 pub mod duplicate_alias;

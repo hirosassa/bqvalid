@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use crate::ast::{Ast, NodeRef};
 use crate::diagnostic::Diagnostic;
 use crate::rules::{
+    ambiguous_or_and::AmbiguousOrAnd,
     apply_function_to_partition_column::ApplyFunctionToPartitionColumn,
     compare_table_suffix_with_subquery::CompareTableSuffixWithSubquery,
     duplicate_alias::DuplicateAlias, invalid_group_by::InvalidGroupBy,
@@ -63,6 +64,7 @@ pub fn all_rules() -> Vec<Box<dyn Rule>> {
         Box::new(WildcardTableWithoutSuffixFilter),
         Box::new(NotInWithSubquery),
         Box::new(NullComparison),
+        Box::new(AmbiguousOrAnd),
     ]
 }
 
@@ -120,7 +122,7 @@ mod tests {
     #[test]
     fn all_rules_have_unique_non_empty_ids() {
         let rules = all_rules();
-        assert_eq!(rules.len(), 11, "every rule must be registered");
+        assert_eq!(rules.len(), 12, "every rule must be registered");
 
         let ids: HashSet<&str> = rules.iter().map(|r| r.id()).collect();
         assert_eq!(ids.len(), rules.len(), "rule ids must be unique");

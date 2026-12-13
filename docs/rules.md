@@ -24,6 +24,7 @@ the config file (see
 | `NOT IN` with a subquery | `not_in_with_subquery` | Warning |
 | Wildcard table without a `_TABLE_SUFFIX` filter | `wildcard_table_without_suffix_filter` | Warning |
 | Using `SELECT *` | `select_star` | Warning |
+| Mixing `AND` and `OR` without parentheses | `ambiguous_or_and` | Warning |
 
 ## Applying a function to a partition column in a filter
 
@@ -433,4 +434,22 @@ SELECT * FROM table1
 SELECT col1, col2 FROM table1
 SELECT * EXCEPT (col3) FROM table1
 SELECT COUNT(*) FROM table1
+```
+
+## Mixing `AND` and `OR` without parentheses
+
+`AND` binds tighter than `OR`, so `a AND b OR c` means `(a AND b) OR c`. Readers
+often assume the opposite, so mixing the two at the same level without
+parentheses is flagged. Wrapping the `AND` (or the `OR`) in parentheses makes the
+intent explicit and is not flagged.
+
+### Example
+
+```sql
+-- Warning
+SELECT col1 FROM table1 WHERE col1 = 1 AND col2 = 2 OR col3 = 3
+
+-- Valid
+SELECT col1 FROM table1 WHERE (col1 = 1 AND col2 = 2) OR col3 = 3
+SELECT col1 FROM table1 WHERE col1 = 1 AND (col2 = 2 OR col3 = 3)
 ```
