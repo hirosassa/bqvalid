@@ -6,6 +6,7 @@ pub mod invalid_group_by;
 pub mod not_in_with_subquery;
 pub mod null_comparison;
 pub mod rule;
+pub mod select_star;
 pub mod unnecessary_order_by;
 pub mod unused_column_in_cte;
 pub mod use_current_date;

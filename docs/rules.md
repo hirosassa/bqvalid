@@ -23,6 +23,7 @@ the config file (see
 | Comparing with NULL using `=` / `!=` / `<>` | `null_comparison` | Error |
 | `NOT IN` with a subquery | `not_in_with_subquery` | Warning |
 | Wildcard table without a `_TABLE_SUFFIX` filter | `wildcard_table_without_suffix_filter` | Warning |
+| Using `SELECT *` | `select_star` | Warning |
 
 ## Applying a function to a partition column in a filter
 
@@ -401,4 +402,32 @@ SELECT col1 FROM `project.dataset.events_*` WHERE col1 = 1
 -- Valid
 SELECT col1 FROM `project.dataset.events_*`
 WHERE _TABLE_SUFFIX BETWEEN '20240101' AND '20240131'
+```
+
+
+## Using `SELECT *`
+
+BigQuery bills by the columns it reads, so `SELECT *` over a wide table inflates
+the bytes scanned, and the shape of the result silently changes whenever the
+source schema does. List the columns you need.
+
+Both `*` and `t.*` are flagged. These forms are not:
+
+- `* EXCEPT (...)` and `* REPLACE (...)`, where the columns are already curated
+- a star inside `EXISTS (...)`, whose columns are never read
+- `COUNT(*)`
+
+In this first version a star that merely relays a CTE (`WITH c AS (...) SELECT *
+FROM c`) is reported like any other.
+
+### Example
+
+```sql
+-- Warning
+SELECT * FROM table1
+
+-- Valid
+SELECT col1, col2 FROM table1
+SELECT * EXCEPT (col3) FROM table1
+SELECT COUNT(*) FROM table1
 ```
