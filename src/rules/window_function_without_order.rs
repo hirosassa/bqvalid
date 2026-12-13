@@ -43,10 +43,9 @@ impl Rule for WindowFunctionWithoutOrder {
         let Some(name) = order_dependent_function(&node, sql) else {
             return;
         };
-        let Some(spec) = find_child_of_kind(&node, "ASTWindowSpecification") else {
-            return;
-        };
-        if !has_order_by(&spec, &node, sql, &mut Vec::new()) {
+        let unordered = find_child_of_kind(&node, "ASTWindowSpecification")
+            .is_some_and(|spec| !has_order_by(&spec, &node, sql, &mut Vec::new()));
+        if unordered {
             let (row, col) = one_based_start(&node);
             diagnostics.push(Diagnostic::new(
                 RULE_ID,
