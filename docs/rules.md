@@ -27,6 +27,7 @@ the config file (see
 | Mixing `AND` and `OR` without parentheses | `ambiguous_or_and` | Warning |
 | Unused CTE | `unused_cte` | Warning |
 | `CROSS JOIN` or comma join without a join condition | `cross_join` | Warning |
+| Order-dependent window function without `ORDER BY` | `window_function_without_order` | Warning |
 
 ## Applying a function to a partition column in a filter
 
@@ -501,4 +502,27 @@ SELECT t1.col1, t2.col2 FROM table1 AS t1, table2 AS t2
 SELECT t1.col1, t2.col2 FROM table1 AS t1 JOIN table2 AS t2 ON t1.id = t2.id
 SELECT t1.col1, item FROM table1 AS t1, UNNEST(t1.items) AS item
 SELECT t1.col1, item FROM table1 AS t1 CROSS JOIN UNNEST(t1.items) AS item
+```
+
+## Order-dependent window function without `ORDER BY`
+
+`ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`,
+`NTH_VALUE` and `NTILE` return different results depending on the row order in
+the window. Without an `ORDER BY` that order is nondeterministic, so the query
+can return different results from run to run.
+
+Aggregate window functions such as `SUM(...) OVER (...)` do not depend on the
+order and are not flagged. A window referenced by name (`OVER w`) is resolved
+through the `WINDOW` clause of the same `SELECT`; a name that cannot be resolved
+is not flagged.
+
+### Example
+
+```sql
+-- Warning
+SELECT ROW_NUMBER() OVER (PARTITION BY col1) FROM table1
+
+-- Valid
+SELECT ROW_NUMBER() OVER (PARTITION BY col1 ORDER BY col2) FROM table1
+SELECT SUM(col2) OVER (PARTITION BY col1) FROM table1
 ```
