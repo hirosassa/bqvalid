@@ -5,7 +5,7 @@ use crate::diagnostic::Diagnostic;
 use crate::rules::{
     ambiguous_or_and::AmbiguousOrAnd,
     apply_function_to_partition_column::ApplyFunctionToPartitionColumn,
-    compare_table_suffix_with_subquery::CompareTableSuffixWithSubquery,
+    compare_table_suffix_with_subquery::CompareTableSuffixWithSubquery, cross_join::CrossJoin,
     duplicate_alias::DuplicateAlias, invalid_group_by::InvalidGroupBy,
     not_in_with_subquery::NotInWithSubquery, null_comparison::NullComparison,
     select_star::SelectStar, unnecessary_order_by::UnnecessaryOrderBy,
@@ -67,6 +67,7 @@ pub fn all_rules() -> Vec<Box<dyn Rule>> {
         Box::new(NullComparison),
         Box::new(AmbiguousOrAnd),
         Box::new(UnusedCte),
+        Box::new(CrossJoin),
     ]
 }
 
@@ -124,7 +125,7 @@ mod tests {
     #[test]
     fn all_rules_have_unique_non_empty_ids() {
         let rules = all_rules();
-        assert_eq!(rules.len(), 13, "every rule must be registered");
+        assert_eq!(rules.len(), 14, "every rule must be registered");
 
         let ids: HashSet<&str> = rules.iter().map(|r| r.id()).collect();
         assert_eq!(ids.len(), rules.len(), "rule ids must be unique");

@@ -26,6 +26,7 @@ the config file (see
 | Using `SELECT *` | `select_star` | Warning |
 | Mixing `AND` and `OR` without parentheses | `ambiguous_or_and` | Warning |
 | Unused CTE | `unused_cte` | Warning |
+| `CROSS JOIN` or comma join without a join condition | `cross_join` | Warning |
 
 ## Applying a function to a partition column in a filter
 
@@ -476,4 +477,28 @@ SELECT col1 FROM used
 WITH base AS (SELECT col1 FROM table1),
 derived AS (SELECT col1 FROM base)
 SELECT col1 FROM derived
+```
+
+## `CROSS JOIN` or comma join without a join condition
+
+`CROSS JOIN` and the comma join (`FROM a, b`) pair every row of one side with
+every row of the other, so an unintended one multiplies the rows scanned and
+returned. Use `JOIN ... ON` instead. A comma join is flagged even when a later
+`WHERE` relates the two sides.
+
+Joins against an array of the left-hand row are correlated, not Cartesian, and
+are not flagged: `UNNEST(t.arr)` with `,` or `CROSS JOIN`, and a path into a
+left-hand alias such as `FROM t, t.arr`.
+
+### Example
+
+```sql
+-- Warning
+SELECT t1.col1, t2.col2 FROM table1 AS t1 CROSS JOIN table2 AS t2
+SELECT t1.col1, t2.col2 FROM table1 AS t1, table2 AS t2
+
+-- Valid
+SELECT t1.col1, t2.col2 FROM table1 AS t1 JOIN table2 AS t2 ON t1.id = t2.id
+SELECT t1.col1, item FROM table1 AS t1, UNNEST(t1.items) AS item
+SELECT t1.col1, item FROM table1 AS t1 CROSS JOIN UNNEST(t1.items) AS item
 ```
