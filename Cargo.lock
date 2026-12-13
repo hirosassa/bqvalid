@@ -500,9 +500,9 @@ checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "googlesql"
-version = "0.4.2"
+version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "051955e699fd2240b964054d11a6e960b79acd9527220aaf7e49ebcf549bfd3c"
+checksum = "5f3d3a7bef249d4656c6ebb89ce80c56ef9e4f996df4f0fdb8b5d6c788c42747"
 dependencies = [
  "sha2",
  "thiserror",

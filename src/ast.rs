@@ -31,9 +31,36 @@ pub struct Point {
     pub column: usize,
 }
 
+/// How an `ASTExpressionSubquery` is introduced, kept independent of the parser
+/// crate's own type so rules never depend on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubqueryModifier {
+    /// `(SELECT ...)`
+    Scalar,
+    /// `ARRAY(SELECT ...)`
+    Array,
+    /// `EXISTS(SELECT ...)`
+    Exists,
+    /// Any other modifier, including variants added by a newer googlesql.
+    /// Rules must treat it conservatively.
+    Other,
+}
+
+impl From<googlesql::SubqueryModifier> for SubqueryModifier {
+    fn from(modifier: googlesql::SubqueryModifier) -> Self {
+        match modifier {
+            googlesql::SubqueryModifier::Scalar => Self::Scalar,
+            googlesql::SubqueryModifier::Array => Self::Array,
+            googlesql::SubqueryModifier::Exists => Self::Exists,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// One arena entry. Private: navigation goes through [`NodeRef`].
 struct NodeData {
     kind: String,
+    subquery_modifier: Option<SubqueryModifier>,
     named: bool,
     byte_range: Range<usize>,
     start: Point,
@@ -205,6 +232,7 @@ fn build_googlesql(
     let range = own_range.clone().unwrap_or(0..0);
     nodes.push(NodeData {
         kind: node.kind().to_string(),
+        subquery_modifier: node.subquery_modifier().map(SubqueryModifier::from),
         named: true,
         start: index.point_at(range.start),
         byte_range: range,
@@ -271,6 +299,12 @@ impl<'a> NodeRef<'a> {
     #[must_use]
     pub fn kind(&self) -> &'a str {
         self.data().map_or("", |d| d.kind.as_str())
+    }
+
+    /// The modifier of an `ASTExpressionSubquery`; `None` for every other node.
+    #[must_use]
+    pub fn subquery_modifier(&self) -> Option<SubqueryModifier> {
+        self.data().and_then(|d| d.subquery_modifier)
     }
 
     /// Whether this is a named node (as opposed to an anonymous token).
@@ -561,6 +595,48 @@ mod googlesql_tests {
         assert!(kinds.contains(&"ASTSelect"), "kinds were: {kinds:?}");
         assert!(kinds.contains(&"ASTFromClause"), "kinds were: {kinds:?}");
         assert!(kinds.contains(&"ASTIdentifier"), "kinds were: {kinds:?}");
+    }
+
+    #[test]
+    fn expression_subquery_modifier_is_exposed_on_the_node() {
+        // The modifier comes from the parser, not the source text, so comments
+        // and case between `ARRAY` and `(` cannot change it.
+        let cases = [
+            ("select (select 1)", SubqueryModifier::Scalar),
+            ("select array(select 1)", SubqueryModifier::Array),
+            ("select ARRAY /* c */\n (select 1)", SubqueryModifier::Array),
+            ("select exists(select 1)", SubqueryModifier::Exists),
+        ];
+        let mut module = module();
+        for (sql, expected) in cases {
+            let ast = Ast::from_googlesql(&mut module, sql).expect("parse");
+            let node = ast
+                .pre_order()
+                .into_iter()
+                .find(|n| n.kind() == "ASTExpressionSubquery")
+                .expect("subquery node");
+            assert_eq!(node.subquery_modifier(), Some(expected), "{sql}");
+        }
+    }
+
+    #[test]
+    fn modifiers_without_a_dedicated_variant_map_to_other() {
+        // `Value` has no bqvalid counterpart; it must not be mistaken for a
+        // modifier that ignores ordering.
+        assert_eq!(
+            SubqueryModifier::from(googlesql::SubqueryModifier::Value),
+            SubqueryModifier::Other
+        );
+    }
+
+    #[test]
+    fn non_subquery_nodes_have_no_subquery_modifier() {
+        let ast = Ast::from_googlesql(&mut module(), "select a from t").expect("parse");
+        assert!(
+            ast.pre_order()
+                .iter()
+                .all(|n| n.subquery_modifier().is_none())
+        );
     }
 
     #[test]
