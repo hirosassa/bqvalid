@@ -416,9 +416,12 @@ Both `*` and `t.*` are flagged. These forms are not:
 - `* EXCEPT (...)` and `* REPLACE (...)`, where the columns are already curated
 - a star inside `EXISTS (...)`, whose columns are never read
 - `COUNT(*)`
+- a CTE body made only of bare stars (see below)
 
-In this first version a star that merely relays a CTE (`WITH c AS (...) SELECT *
-FROM c`) is reported like any other.
+In this first version a CTE whose body only relays its source with bare stars
+(`WITH b AS (SELECT * FROM a)`) is tolerated. A star next to other columns
+(`SELECT *, 1 AS n`) and the star of the final query that reads the CTE are still
+reported.
 
 ### Example
 
