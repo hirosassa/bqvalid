@@ -20,6 +20,7 @@ the config file (see
 | Unnecessary ORDER BY in CTE or subquery | `unnecessary_order_by` | Warning |
 | Invalid GROUP BY usage | `invalid_group_by` | Error |
 | Duplicate alias in a SELECT list | `duplicate_alias` | Error |
+| Comparing with NULL using `=` / `!=` / `<>` | `null_comparison` | Error |
 
 ## Applying a function to a partition column in a filter
 
@@ -332,4 +333,24 @@ SELECT
   col2 AS y
 FROM
   table1
+```
+
+
+## Comparing with NULL using `=` / `!=` / `<>`
+
+In SQL, `x = NULL`, `x != NULL` and `x <> NULL` evaluate to NULL for every row,
+never to TRUE or FALSE. A `WHERE` or `JOIN ... ON` built on them silently
+matches nothing, and the query still runs, so the mistake is easy to miss.
+
+The rule flags these comparisons with `NULL` on either side. The NULL-safe forms
+`IS NULL`, `IS NOT NULL` and `IS [NOT] DISTINCT FROM` are left alone.
+
+### Example
+
+```sql
+-- Invalid: never true
+SELECT col1 FROM table1 WHERE col1 = NULL
+
+-- Valid
+SELECT col1 FROM table1 WHERE col1 IS NULL
 ```
