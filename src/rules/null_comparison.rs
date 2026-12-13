@@ -41,9 +41,6 @@ impl Rule for NullComparison {
 fn null_comparison_operator<'s>(binary: &NodeRef<'_>, sql: &'s str) -> Option<&'s str> {
     let children = binary.children();
     let (left, right) = (children.first()?, children.last()?);
-    if left.id() == right.id() {
-        return None;
-    }
     if left.kind() != "ASTNullLiteral" && right.kind() != "ASTNullLiteral" {
         return None;
     }
