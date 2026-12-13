@@ -620,6 +620,16 @@ mod googlesql_tests {
     }
 
     #[test]
+    fn modifiers_without_a_dedicated_variant_map_to_other() {
+        // `Value` has no bqvalid counterpart; it must not be mistaken for a
+        // modifier that ignores ordering.
+        assert_eq!(
+            SubqueryModifier::from(googlesql::SubqueryModifier::Value),
+            SubqueryModifier::Other
+        );
+    }
+
+    #[test]
     fn non_subquery_nodes_have_no_subquery_modifier() {
         let ast = Ast::from_googlesql(&mut module(), "select a from t").expect("parse");
         assert!(
