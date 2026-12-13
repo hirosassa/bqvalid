@@ -54,37 +54,34 @@ fn is_plain_star(column: &NodeRef<'_>) -> bool {
 /// True when the select item sits in a CTE body whose whole select list is bare
 /// stars, i.e. the CTE only relays its source unchanged.
 fn is_cte_relay(column: &NodeRef<'_>) -> bool {
-    let Some(select) = find_parent_select(column) else {
-        return false;
-    };
-    let is_cte_body = select
-        .parent()
-        .and_then(|query| query.parent())
-        .is_some_and(|entry| entry.kind() == "ASTAliasedQuery");
-    is_cte_body
-        && find_child_of_kind(&select, "ASTSelectList").is_some_and(|list| {
-            list.named_children()
-                .iter()
-                .all(|item| item.kind() == "ASTSelectColumn" && is_plain_star(item))
-        })
+    find_parent_select(column).is_some_and(|select| {
+        let is_cte_body = select
+            .parent()
+            .and_then(|query| query.parent())
+            .is_some_and(|entry| entry.kind() == "ASTAliasedQuery");
+        is_cte_body
+            && find_child_of_kind(&select, "ASTSelectList").is_some_and(|list| {
+                list.named_children()
+                    .iter()
+                    .all(|item| item.kind() == "ASTSelectColumn" && is_plain_star(item))
+            })
+    })
 }
 
 /// True when the select item belongs to a query used as `EXISTS (...)`,
 /// possibly through set operations such as `UNION ALL`.
 fn is_inside_exists(column: &NodeRef<'_>) -> bool {
-    let mut current = column.parent();
-    while let Some(node) = current {
-        match node.kind() {
-            "ASTSelectList" | "ASTSelect" | "ASTQuery" | "ASTSetOperation" => {
-                current = node.parent();
-            }
-            "ASTExpressionSubquery" => {
-                return matches!(node.subquery_modifier(), Some(SubqueryModifier::Exists));
-            }
-            _ => return false,
-        }
-    }
-    false
+    std::iter::successors(column.parent(), NodeRef::parent)
+        .find(|node| {
+            !matches!(
+                node.kind(),
+                "ASTSelectList" | "ASTSelect" | "ASTQuery" | "ASTSetOperation"
+            )
+        })
+        .is_some_and(|node| {
+            node.kind() == "ASTExpressionSubquery"
+                && matches!(node.subquery_modifier(), Some(SubqueryModifier::Exists))
+        })
 }
 
 #[cfg(test)]
