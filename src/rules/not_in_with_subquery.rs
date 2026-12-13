@@ -37,19 +37,18 @@ impl Rule for NotInWithSubquery {
 /// True when `in_expr` is `<expr> NOT IN (<subquery>)`.
 fn is_not_in_subquery(in_expr: &NodeRef<'_>, sql: &str) -> bool {
     let children = in_expr.children();
-    let (Some(operand), Some(location)) = (
-        children.first(),
-        children.iter().find(|c| c.kind() == "ASTLocation"),
-    ) else {
-        return false;
-    };
-    if !children.iter().any(|c| c.kind() == "ASTQuery") {
-        return false;
-    }
+    let has_subquery = children.iter().any(|c| c.kind() == "ASTQuery");
+    let location = children.iter().find(|c| c.kind() == "ASTLocation");
     // `NOT` has no node of its own: it sits between the operand and the `IN`
     // location.
-    sql.get(operand.end_byte()..location.start_byte())
-        .is_some_and(|between| between.trim().eq_ignore_ascii_case("not"))
+    has_subquery
+        && children
+            .first()
+            .zip(location)
+            .is_some_and(|(operand, location)| {
+                sql.get(operand.end_byte()..location.start_byte())
+                    .is_some_and(|between| between.trim().eq_ignore_ascii_case("not"))
+            })
 }
 
 #[cfg(test)]
