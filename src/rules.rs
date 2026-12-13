@@ -14,5 +14,6 @@ pub mod unused_column_in_cte;
 pub mod unused_cte;
 pub mod use_current_date;
 pub mod wildcard_table_without_suffix_filter;
+pub mod window_function_without_order;
 
 pub use rule::{Rule, all_rules, known_rule_ids, run_rules, run_rules_ignoring};
