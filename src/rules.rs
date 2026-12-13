@@ -1,6 +1,7 @@
 pub mod ambiguous_or_and;
 pub mod apply_function_to_partition_column;
 pub mod compare_table_suffix_with_subquery;
+pub mod cross_join;
 pub mod duplicate_alias;
 pub mod helpers;
 pub mod invalid_group_by;
