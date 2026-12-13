@@ -3,6 +3,7 @@ pub mod compare_table_suffix_with_subquery;
 pub mod duplicate_alias;
 pub mod helpers;
 pub mod invalid_group_by;
+pub mod null_comparison;
 pub mod rule;
 pub mod unnecessary_order_by;
 pub mod unused_column_in_cte;
