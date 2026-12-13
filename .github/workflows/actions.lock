@@ -10,7 +10,7 @@ workflows:
     '.github/workflows/test.yaml':
         - 'actions/checkout@v7.0.1'
         - 'codecov/codecov-action@v7.1.1'
-        - 'taiki-e/install-action@v2.90.11'
+        - 'taiki-e/install-action@v2.90.14'
     '.github/workflows/verify-lockfile.yaml':
         - 'actions/checkout@v7.0.1'
 dependencies:
@@ -41,8 +41,8 @@ dependencies:
         commit: 'sha1-d1434d08867e3ee9daa34448df10607b98908d29'
         owner_id: 7289241
         repo_id: 812112570
-    'taiki-e/install-action@v2.90.11':
-        ref: 'v2.90.11'
-        commit: 'sha1-073e1fd0bc889c9aee68dbaaa927cde1b5653a83'
+    'taiki-e/install-action@v2.90.14':
+        ref: 'v2.90.14'
+        commit: 'sha1-b5eb9569a29786d1a546d194cfecdb4cb75a3814'
         owner_id: 43724913
         repo_id: 442947557
