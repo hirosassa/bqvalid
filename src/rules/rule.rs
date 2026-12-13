@@ -10,7 +10,7 @@ use crate::rules::{
     not_in_with_subquery::NotInWithSubquery, null_comparison::NullComparison,
     select_star::SelectStar, unnecessary_order_by::UnnecessaryOrderBy,
     unused_column_in_cte::UnusedColumnInCte, unused_cte::UnusedCte,
-    use_current_date::UseCurrentDate,
+    use_current_date::UseCurrentDate, where_after_left_join_filter::WhereAfterLeftJoinFilter,
     wildcard_table_without_suffix_filter::WildcardTableWithoutSuffixFilter,
     window_function_without_order::WindowFunctionWithoutOrder,
 };
@@ -70,6 +70,7 @@ pub fn all_rules() -> Vec<Box<dyn Rule>> {
         Box::new(UnusedCte),
         Box::new(CrossJoin),
         Box::new(WindowFunctionWithoutOrder),
+        Box::new(WhereAfterLeftJoinFilter),
     ]
 }
 
@@ -127,7 +128,7 @@ mod tests {
     #[test]
     fn all_rules_have_unique_non_empty_ids() {
         let rules = all_rules();
-        assert_eq!(rules.len(), 15, "every rule must be registered");
+        assert_eq!(rules.len(), 16, "every rule must be registered");
 
         let ids: HashSet<&str> = rules.iter().map(|r| r.id()).collect();
         assert_eq!(ids.len(), rules.len(), "rule ids must be unique");
