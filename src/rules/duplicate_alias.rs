@@ -3,7 +3,9 @@ use std::collections::HashSet;
 use crate::ast::NodeRef;
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::rules::helpers::{find_child_of_kind, get_node_text, one_based_start};
+use crate::rules::helpers::{
+    find_child_of_kind, find_parent_select, get_node_text, one_based_start,
+};
 use crate::rules::rule::Rule;
 
 const RULE_ID: &str = "duplicate_alias";
@@ -28,20 +30,15 @@ impl Rule for DuplicateAlias {
 }
 
 fn check_select(select: &NodeRef<'_>, sql: &str, diagnostics: &mut Vec<Diagnostic>) {
-    let Some(select_list) = find_child_of_kind(select, "ASTSelectList") else {
-        return;
-    };
-
     let mut seen: HashSet<String> = HashSet::new();
-    for column in select_list.named_children() {
-        if column.kind() != "ASTSelectColumn" {
-            continue;
-        }
-        // Columns without an alias are not compared: BigQuery derives their
-        // names implicitly and this rule only judges what the author spelled out.
-        let Some(alias) = alias_identifier(&column) else {
-            continue;
-        };
+    // Columns without an alias are not compared: BigQuery derives their names
+    // implicitly and this rule only judges what the author spelled out.
+    let aliases = select
+        .pre_order()
+        .into_iter()
+        .filter(|node| node.kind() == "ASTSelectColumn" && is_column_of(node, select))
+        .filter_map(|column| alias_identifier(&column));
+    for alias in aliases {
         let name = normalize_alias(get_node_text(&alias, sql));
         if !seen.insert(name.clone()) {
             let (row, col) = one_based_start(&alias);
@@ -56,6 +53,11 @@ fn check_select(select: &NodeRef<'_>, sql: &str, diagnostics: &mut Vec<Diagnosti
             ));
         }
     }
+}
+
+/// True when `column` belongs to `select`'s own list, not to a nested SELECT.
+fn is_column_of(column: &NodeRef<'_>, select: &NodeRef<'_>) -> bool {
+    find_parent_select(column).is_some_and(|owner| owner.id() == select.id())
 }
 
 /// The identifier node of the alias attached to a select column, if any.
