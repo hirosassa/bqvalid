@@ -9,5 +9,6 @@ pub mod rule;
 pub mod unnecessary_order_by;
 pub mod unused_column_in_cte;
 pub mod use_current_date;
+pub mod wildcard_table_without_suffix_filter;
 
 pub use rule::{Rule, all_rules, known_rule_ids, run_rules, run_rules_ignoring};
