@@ -28,6 +28,7 @@ the config file (see
 | Unused CTE | `unused_cte` | Warning |
 | `CROSS JOIN` or comma join without a join condition | `cross_join` | Warning |
 | Order-dependent window function without `ORDER BY` | `window_function_without_order` | Warning |
+| `WHERE` filter on a `LEFT JOIN`ed table | `where_after_left_join_filter` | Warning |
 
 ## Applying a function to a partition column in a filter
 
@@ -525,4 +526,39 @@ SELECT ROW_NUMBER() OVER (PARTITION BY col1) FROM table1
 -- Valid
 SELECT ROW_NUMBER() OVER (PARTITION BY col1 ORDER BY col2) FROM table1
 SELECT SUM(col2) OVER (PARTITION BY col1) FROM table1
+```
+
+## `WHERE` filter on a `LEFT JOIN`ed table
+
+A `LEFT JOIN` keeps the left rows that have no match, with `NULL` in the right
+table's columns. A `WHERE` condition on a right-table column (`r.status = 'a'`)
+is never true for those `NULL`s, so the unmatched rows are dropped and the query
+behaves like an `INNER JOIN`. Move the condition to the `ON` clause to keep the
+outer join, or write `JOIN` if the inner join is what you mean.
+
+To keep false positives low, this first version only flags a plain
+`alias.column <op> literal` comparison (`=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`)
+that is one of the top-level `AND` conditions of the `WHERE` clause. `alias` must
+be the alias of a `LEFT JOIN`ed table (or its last name segment when it has no
+alias); unqualified columns are not resolved. These are not flagged:
+
+- `r.id IS NULL` (the anti-join idiom) and `IS NOT NULL`
+- conditions under `OR` or `NOT`, `BETWEEN`, `IN`, `LIKE`
+- comparisons against another column, a parameter or `NULL`
+
+### Example
+
+```sql
+-- Warning
+SELECT t1.col1 FROM table1 AS t1
+LEFT JOIN table2 AS t2 ON t1.id = t2.id
+WHERE t2.status = 'active'
+
+-- Valid
+SELECT t1.col1 FROM table1 AS t1
+LEFT JOIN table2 AS t2 ON t1.id = t2.id AND t2.status = 'active'
+
+SELECT t1.col1 FROM table1 AS t1
+LEFT JOIN table2 AS t2 ON t1.id = t2.id
+WHERE t2.id IS NULL
 ```
