@@ -22,6 +22,7 @@ the config file (see
 | Duplicate alias in a SELECT list | `duplicate_alias` | Error |
 | Comparing with NULL using `=` / `!=` / `<>` | `null_comparison` | Error |
 | `NOT IN` with a subquery | `not_in_with_subquery` | Warning |
+| Wildcard table without a `_TABLE_SUFFIX` filter | `wildcard_table_without_suffix_filter` | Warning |
 
 ## Applying a function to a partition column in a filter
 
@@ -376,4 +377,28 @@ SELECT col1 FROM table1 WHERE col1 NOT IN (SELECT col2 FROM table2)
 -- Preferred
 SELECT col1 FROM table1 AS t1
 WHERE NOT EXISTS (SELECT 1 FROM table2 AS t2 WHERE t2.col2 = t1.col1)
+```
+
+
+## Wildcard table without a `_TABLE_SUFFIX` filter
+
+A wildcard table such as `` `project.dataset.events_*` `` matches every table
+sharing the prefix. Unless the `WHERE` clause restricts `_TABLE_SUFFIX`, BigQuery
+scans all of them, and the bytes billed grow with every new shard.
+
+The rule flags a wildcard table whose own `SELECT` has no `_TABLE_SUFFIX`
+reference in its `WHERE` clause (bare or qualified, e.g. `e._TABLE_SUFFIX`). A
+filter in an outer query does not count for a wildcard in a subquery or CTE.
+Comparing `_TABLE_SUFFIX` with a subquery is covered separately by
+`compare_table_suffix_with_subquery`.
+
+### Example
+
+```sql
+-- Warning: scans every events_* table
+SELECT col1 FROM `project.dataset.events_*` WHERE col1 = 1
+
+-- Valid
+SELECT col1 FROM `project.dataset.events_*`
+WHERE _TABLE_SUFFIX BETWEEN '20240101' AND '20240131'
 ```

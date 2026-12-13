@@ -90,6 +90,23 @@ pub fn is_function_name(node: &NodeRef<'_>) -> bool {
     }
 }
 
+/// True when `node` is a bare `_TABLE_SUFFIX` reference: the `ASTPathExpression`
+/// whose text is exactly that single name.
+pub fn is_table_suffix(node: &NodeRef<'_>, sql: &str) -> bool {
+    node.kind() == "ASTPathExpression"
+        && get_node_text(node, sql).eq_ignore_ascii_case("_table_suffix")
+}
+
+/// True when `node` is a `_TABLE_SUFFIX` reference, bare or qualified with a
+/// table alias (`t._TABLE_SUFFIX`).
+pub fn is_table_suffix_reference(node: &NodeRef<'_>, sql: &str) -> bool {
+    node.kind() == "ASTPathExpression"
+        && node
+            .children()
+            .last()
+            .is_some_and(|last| get_node_text(last, sql).eq_ignore_ascii_case("_table_suffix"))
+}
+
 /// Parse `sql` into a neutral [`crate::ast::Ast`] via the googlesql (ZetaSQL)
 /// backend (test helper).
 ///

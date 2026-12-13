@@ -1,7 +1,7 @@
 use crate::ast::NodeRef;
 
 use crate::diagnostic::{Diagnostic, Severity};
-use crate::rules::helpers::{get_node_text, one_based_start};
+use crate::rules::helpers::{is_table_suffix, one_based_start};
 use crate::rules::rule::Rule;
 
 const RULE_ID: &str = "compare_table_suffix_with_subquery";
@@ -24,13 +24,6 @@ impl Rule for CompareTableSuffixWithSubquery {
             }
         }
     }
-}
-
-/// True when `node` is a `_TABLE_SUFFIX` reference: the `ASTPathExpression`
-/// wrapping the identifier on googlesql (whose text is the single name).
-fn is_table_suffix(node: &NodeRef<'_>, src: &str) -> bool {
-    node.kind() == "ASTPathExpression"
-        && get_node_text(node, src).eq_ignore_ascii_case("_table_suffix")
 }
 
 /// True when `node` is a scalar subquery (`ASTExpressionSubquery` on googlesql).
