@@ -21,6 +21,7 @@ the config file (see
 | Invalid GROUP BY usage | `invalid_group_by` | Error |
 | Duplicate alias in a SELECT list | `duplicate_alias` | Error |
 | Comparing with NULL using `=` / `!=` / `<>` | `null_comparison` | Error |
+| `NOT IN` with a subquery | `not_in_with_subquery` | Warning |
 
 ## Applying a function to a partition column in a filter
 
@@ -353,4 +354,26 @@ SELECT col1 FROM table1 WHERE col1 = NULL
 
 -- Valid
 SELECT col1 FROM table1 WHERE col1 IS NULL
+```
+
+
+## `NOT IN` with a subquery
+
+`x NOT IN (SELECT ...)` evaluates to NULL, not TRUE, for every row as soon as the
+subquery returns a single NULL, so the filter silently matches nothing. It is
+also usually executed less efficiently than an anti-join. Use `NOT EXISTS` or
+`LEFT JOIN ... WHERE ... IS NULL` instead.
+
+A literal list such as `x NOT IN (1, 2, 3)` and `NOT IN UNNEST(...)` are not
+flagged, and neither is the positive `IN (SELECT ...)`.
+
+### Example
+
+```sql
+-- Warning
+SELECT col1 FROM table1 WHERE col1 NOT IN (SELECT col2 FROM table2)
+
+-- Preferred
+SELECT col1 FROM table1 AS t1
+WHERE NOT EXISTS (SELECT 1 FROM table2 AS t2 WHERE t2.col2 = t1.col1)
 ```
