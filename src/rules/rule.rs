@@ -127,8 +127,7 @@ mod tests {
     #[test]
     fn all_rules_have_unique_non_empty_ids() {
         let rules = all_rules();
-        assert_eq!(rules.len(), 14, "every rule must be registered");
-        assert_eq!(rules.len(), 12, "every rule must be registered");
+        assert_eq!(rules.len(), 15, "every rule must be registered");
 
         let ids: HashSet<&str> = rules.iter().map(|r| r.id()).collect();
         assert_eq!(ids.len(), rules.len(), "rule ids must be unique");
