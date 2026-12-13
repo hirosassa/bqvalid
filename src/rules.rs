@@ -10,6 +10,7 @@ pub mod rule;
 pub mod select_star;
 pub mod unnecessary_order_by;
 pub mod unused_column_in_cte;
+pub mod unused_cte;
 pub mod use_current_date;
 pub mod wildcard_table_without_suffix_filter;
 

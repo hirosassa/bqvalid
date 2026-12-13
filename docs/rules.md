@@ -25,6 +25,7 @@ the config file (see
 | Wildcard table without a `_TABLE_SUFFIX` filter | `wildcard_table_without_suffix_filter` | Warning |
 | Using `SELECT *` | `select_star` | Warning |
 | Mixing `AND` and `OR` without parentheses | `ambiguous_or_and` | Warning |
+| Unused CTE | `unused_cte` | Warning |
 
 ## Applying a function to a partition column in a filter
 
@@ -452,4 +453,27 @@ SELECT col1 FROM table1 WHERE col1 = 1 AND col2 = 2 OR col3 = 3
 -- Valid
 SELECT col1 FROM table1 WHERE (col1 = 1 AND col2 = 2) OR col3 = 3
 SELECT col1 FROM table1 WHERE col1 = 1 AND (col2 = 2 OR col3 = 3)
+```
+
+## Unused CTE
+
+A CTE that is defined in a `WITH` clause but never referenced is dead code that
+readers still have to understand. Remove it.
+
+A reference from another CTE counts as a use, even if that CTE is itself unused
+(the outer CTE is reported on its own). A recursive CTE that only refers to
+itself is unused. CTE names are compared case-insensitively.
+
+### Example
+
+```sql
+-- Warning: `unused` is never referenced
+WITH used AS (SELECT col1 FROM table1),
+unused AS (SELECT col2 FROM table2)
+SELECT col1 FROM used
+
+-- Valid
+WITH base AS (SELECT col1 FROM table1),
+derived AS (SELECT col1 FROM base)
+SELECT col1 FROM derived
 ```
